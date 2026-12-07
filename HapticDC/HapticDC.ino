@@ -1,0 +1,1075 @@
+/*
+ * HapticDC — Xbox haptic motor control + PZEM-017 data logger
+ * ESP32-S3 N16R8 (GOOUUU ESP32-S3-CAM board, camera unused) — v2, RTOS rewrite
+ * =========================================================================
+ * Rewrite of XboxHapticLogger (ESP32 WROOM). What changed and why:
+ *
+ *  - WiFi (softAP + web UI) and Bluetooth LE (Xbox controller) now run AT THE
+ *    SAME TIME. The old boot state machine / 60 s fallback / reboot-to-switch
+ *    dance is gone. Both inputs feed one arbiter (see controlStep()).
+ *  - Web UI is driven over a WebSocket (/ws). The old UI opened a new HTTP
+ *    request per slider tick on a single-threaded blocking WebServer that was
+ *    also busy with SPIFFS + PZEM — that was the "bit of delay". Now motor
+ *    commands are ~10-byte frames on a persistent socket, handled by the
+ *    async TCP task, applied by the control task within ≤5 ms.
+ *    Sensor data is PUSHED to the page at 5 Hz instead of polled every 2 s.
+ *  - FreeRTOS tasks (see section 10):
+ *        loop()        core 1, prio 4  Bluepad32 + arbiter + motors + rumble
+ *        pzemTask      core 0, prio 3  Modbus RTU poll, blocking, 10 Hz
+ *        loggerTask    core 0, prio 2  SD / flash storage + CSV recording
+ *        telemetryTask core 0, prio 2  5 Hz WebSocket push
+ *        (AsyncTCP + WiFi stack run on their own tasks)
+ *    SD/flash I/O can stall for 100+ ms; it can no longer delay motor output.
+ *  - Storage: microSD (SD_MMC, 1-bit) is used whenever a card is detected,
+ *    otherwise the internal-flash LittleFS partition. Card is (re)detected at
+ *    runtime — insert it any time between recordings.
+ *  - 16 MB flash: custom partitions.csv (2×3 MB app slots + 9.9 MB LittleFS).
+ *    PSRAM (8 MB, OPI) holds the CSV write buffer.
+ *  - Time: DS3231 is read once at boot (phase-locked to its second tick) and
+ *    loaded into the ESP32 system clock; CSV timestamps use gettimeofday(), so
+ *    no I2C traffic per row and milliseconds are real. Re-synced hourly while idle.
+ *
+ * PIN MAP  (every pin below is digital-only use → unaffected by WiFi/BT;
+ *           ADC2 is irrelevant because analogRead() is never used)
+ * ----------------------------------------------------------------------
+ *   DS3231 RTC (I2C)    SDA=GPIO1  SCL=GPIO2   (the board's QWIIC header)
+ *   PZEM-017 RS485      UART1  RX=GPIO5 ◄── converter TXD
+ *                              TX=GPIO4 ──► converter RXD   (9600 8N2)
+ *   MDDS30 (Motor 1)    GPIO6  → RC1 (or RC2, match your terminal block)
+ *   MDDRC10 (Motor 2)   GPIO7  → RC1
+ *   MDDRC10 (Motor 3)   GPIO15 → RC2
+ *   microSD (on board)  CLK=39 CMD=38 D0=40, SD_MMC 1-bit — fixed by the PCB
+ *   Status NeoPixel     GPIO48 (on board)
+ *   Serial monitor      UART0 GPIO43/44 via the CH343 USB port (115200)
+ *
+ *   Deliberately NOT used: GPIO0/3/45/46 (strapping), 19/20 (native USB),
+ *   26-32 (flash), 35-37 (octal PSRAM), 38-40 (SD card), 43/44 (UART0).
+ *   GPIO4-18 are the camera-connector pins — they are free ONLY because no
+ *   camera module is plugged in. Do not fit a camera with this wiring.
+ *   Free spare headers: GPIO8-14, 16-18.
+ *
+ * CONTROLS
+ * ----------------------------------------------------------------------
+ *   Xbox (BLE):  right stick (dominant axis) → M2 / M3,  Y = M1 fwd, X = M1 rev,
+ *                A = start rec, B = stop rec, LB = pause/resume rec.
+ *   Web UI:      X/Y buttons (M1), two sliders (M2, M3), spring back to 0.
+ *   Arbitration: if the controller is deflected/pressed it OWNS the motors;
+ *                otherwise fresh web input is used. Neither → stop.
+ *   Failsafes:   web input older than 300 ms (tab closed, WiFi drop, phone
+ *                locked) → 0.  Controller silent > 5 s → 0.  Boot → 0.
+ *   Max motor power caps (per motor) apply to BOTH paths at one choke point.
+ *
+ * LIBRARIES / BOARD (see README.md for the full walkthrough)
+ *   Board package  "ESP32 + Bluepad32" (Ricardo Quesada), an ESP32-S3 board
+ *   Library        RTClib (Adafruit)
+ *   Library        ESP Async WebServer + Async TCP  (mathieucarbou or ESP32Async fork)
+ *   Arduino IDE    Flash 16MB, PSRAM "OPI PSRAM", Partition "Custom"
+ *                  (partitions.csv beside this file), USB CDC On Boot: Disabled
+ * =========================================================================
+ */
+
+// ==========================================================================
+// 1. INCLUDES
+// ==========================================================================
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ESPAsyncWebServer.h>
+#include <SD_MMC.h>
+#include <LittleFS.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <RTClib.h>
+#include <Bluepad32.h>
+#include <sys/time.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
+
+// ==========================================================================
+// 2. USER CONFIGURATION
+// ==========================================================================
+
+// ---- WiFi access point -----------------------------------------------------
+const char* AP_SSID    = "XboxHapticLogger";
+const char* AP_PASS    = "haptic1234";      // min 8 chars
+const uint8_t AP_CHANNEL  = 6;              // fixed channel: no scan/roam hiccups
+const uint8_t AP_MAX_CONN = 4;
+
+// ---- Pins (see header) -----------------------------------------------------
+#define I2C_SDA_PIN      1
+#define I2C_SCL_PIN      2
+#define PZEM_RX_PIN      5      // ← RS485 converter TXD
+#define PZEM_TX_PIN      4      // → RS485 converter RXD
+#define MDDS30_RC1_PIN   6
+#define RC_M2_PIN        7
+#define RC_M3_PIN        15
+#define SD_CLK_PIN       39
+#define SD_CMD_PIN       38
+#define SD_D0_PIN        40
+#define STATUS_LED_PIN   48
+
+// ---- PZEM-017 --------------------------------------------------------------
+// Auto-flow-control RS485 converter (no DE/RE pin). Default shunt range of the
+// PZEM-017 is 100 A, which matches the 100 A shunt — nothing to configure.
+#define PZEM_ADDR        0x01
+const uint32_t PZEM_POLL_MS    = 100;      // 10 Hz (a transaction takes ~35 ms)
+const uint32_t PZEM_TIMEOUT_MS = 120;
+const int      PZEM_FAIL_LIMIT = 4;
+const float    PZEM_RANGE_A    = 100.0f;   // shunt rating
+const float    PZEM_RANGE_W    = 30000.0f;
+
+// ---- RC servo outputs (LEDC) -----------------------------------------------
+const int RC_FREQ_HZ  = 50;
+const int RC_RES_BITS = 16;
+const int RC_STOP_US  = 1500;
+const int RC_MIN_US   = 1000;
+const int RC_MAX_US   = 2000;
+const int STICK_DEADZONE = 60;               // of ±512
+
+// ---- Timing ----------------------------------------------------------------
+const uint32_t WEB_MOTOR_TIMEOUT_MS   = 300; // page sends every 40 ms while held
+const uint32_t GAMEPAD_DATA_TIMEOUT_MS = 5000;
+const uint32_t RUMBLE_UPDATE_MS       = 100;
+const uint32_t TELEMETRY_MS           = 200;
+
+// ---- Recording -------------------------------------------------------------
+const float    REC_INTERVAL_MIN_S = 0.2f;
+const float    REC_INTERVAL_MAX_S = 60.0f;
+const uint64_t MIN_FREE_BYTES     = 256ULL * 1024;   // refuse to start below
+const uint32_t LOG_FLUSH_MS       = 1000;            // max data-at-risk on power loss
+const uint32_t SD_RETRY_MS        = 4000;
+const size_t   LOG_BUF_BYTES      = 32 * 1024;       // PSRAM if available
+
+// ---- Task priorities / cores ----------------------------------------------
+const int CONTROL_PRIO = 4;                  // loop() itself
+const int PZEM_PRIO = 3, LOGGER_PRIO = 2, TELEM_PRIO = 2;
+
+// ==========================================================================
+// 3. TYPES
+// ==========================================================================
+struct HapticCfg { float minVib, maxVib, minA, maxA, minW, maxW; uint8_t src; };
+struct RecordCfg { uint8_t mode; float intervalS, dV, dA, dW; };
+struct MotorCapCfg { float m1, m2, m3; };
+struct Pz { float v, a, p, e; bool online, have; uint32_t seq; };
+struct Cmd { int8_t m1; int16_t m2, m3; };   // m1: -1/0/+1, m2/m3: -100..100 %
+
+enum FbPattern { FB_NONE, FB_REC_START_OK, FB_REC_START_ERR, FB_REC_STOP_OK, FB_REC_STOP_ERR };
+enum RecAction : uint8_t { REC_START, REC_PAUSE, REC_RESUME, REC_STOP, REC_TOGGLE_PAUSE };
+enum { ST_SD = 0, ST_FLASH = 1 };
+
+struct RecReq { RecAction act; bool fromPad; uint32_t id; };
+
+// ==========================================================================
+// 4. GLOBAL STATE
+// ==========================================================================
+static portMUX_TYPE gMux = portMUX_INITIALIZER_UNLOCKED;   // guards small structs below
+
+Preferences prefs;
+AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
+RTC_DS3231 rtc;
+SemaphoreHandle_t i2cMtx = nullptr;
+
+bool rtcAvailable = false, rtcLostPower = false;
+
+// Persistent config (copy under gMux)
+HapticCfg   hapticCfg = { 20.0f, 100.0f, 5.0f, 15.0f, 30.0f, 120.0f, 0 };
+RecordCfg   recordCfg = { 0, 1.0f, 0.5f, 0.10f, 1.0f };
+MotorCapCfg motorCap  = { 98.0f, 95.0f, 95.0f };
+
+// Live PZEM snapshot
+static Pz pz = {0, 0, 0, 0, false, false, 0};
+
+// Controller (touched ONLY from loop())
+ControllerPtr myController = nullptr;
+uint32_t lastGamepadDataMs = 0;
+
+// Web command (written by async task, read by loop())
+static Cmd      webCmd = {0, 0, 0};
+static uint32_t webCmdStampMs = 0;
+
+// Live outputs (written by loop(), read everywhere)
+static volatile float livePct[3] = {0, 0, 0};   // applied M1..M3 %
+static volatile float rumblePct  = 0.0f;
+static volatile bool  ctlConnected = false;
+static volatile bool  ctlOwns      = false;     // controller currently owns motors
+int pulseUs[3] = {RC_STOP_US, RC_STOP_US, RC_STOP_US};
+
+// Feedback pattern engine (loop() only) + request from logger task
+FbPattern fbPattern = FB_NONE;
+uint32_t fbStartMs = 0, fbLastStep = 0; int fbStep = 0;
+static volatile uint8_t pendingFb = FB_NONE;
+
+// Storage
+static volatile bool sdMounted = false, flashMounted = false;
+static volatile uint64_t storUsed[2] = {0, 0}, storTotal[2] = {0, 0};
+
+// Recording status (logger task owns; others read)
+static volatile uint8_t recState = 0;           // 0 idle, 1 recording, 2 paused
+static volatile int     recStore = -1;          // which store the open file is on
+static char recFileName[40] = "";
+static char recErr[64]      = "";
+static QueueHandle_t     recQ = nullptr;
+static SemaphoreHandle_t recReqMtx = nullptr, recDone = nullptr;
+static volatile uint32_t recReplyId = 0;
+static volatile bool     recReplyOk = false;
+static uint32_t          recNextId = 1;
+
+uint32_t rebootAtMs = 0;
+
+#include "webpage.h"
+
+// ==========================================================================
+// 5. SMALL HELPERS
+// ==========================================================================
+static Pz pzGet()               { portENTER_CRITICAL(&gMux); Pz c = pz; portEXIT_CRITICAL(&gMux); return c; }
+static HapticCfg getHaptic()    { portENTER_CRITICAL(&gMux); HapticCfg c = hapticCfg; portEXIT_CRITICAL(&gMux); return c; }
+static RecordCfg getRecordCfg() { portENTER_CRITICAL(&gMux); RecordCfg c = recordCfg; portEXIT_CRITICAL(&gMux); return c; }
+static MotorCapCfg getCap()     { portENTER_CRITICAL(&gMux); MotorCapCfg c = motorCap; portEXIT_CRITICAL(&gMux); return c; }
+
+static void setRecErr(const char* s) {
+  portENTER_CRITICAL(&gMux); strlcpy(recErr, s, sizeof(recErr)); portEXIT_CRITICAL(&gMux);
+}
+
+static fs::FS& storeFS(int s) { return s == ST_SD ? (fs::FS&)SD_MMC : (fs::FS&)LittleFS; }
+
+// ==========================================================================
+// 6. PERSISTENT CONFIG (NVS) — same keys as the old firmware
+// ==========================================================================
+void loadConfig() {
+  prefs.begin("cfg", true);
+  hapticCfg.minVib = prefs.getFloat("vmin", hapticCfg.minVib);
+  hapticCfg.maxVib = prefs.getFloat("vmax", hapticCfg.maxVib);
+  hapticCfg.minA   = prefs.getFloat("amin", hapticCfg.minA);
+  hapticCfg.maxA   = prefs.getFloat("amax", hapticCfg.maxA);
+  hapticCfg.minW   = prefs.getFloat("wmin", hapticCfg.minW);
+  hapticCfg.maxW   = prefs.getFloat("wmax", hapticCfg.maxW);
+  hapticCfg.src    = prefs.getUChar("hsrc", hapticCfg.src);
+  recordCfg.mode      = prefs.getUChar("rmode", recordCfg.mode);
+  recordCfg.intervalS = prefs.getFloat("rint", recordCfg.intervalS);
+  recordCfg.dV        = prefs.getFloat("rdv",  recordCfg.dV);
+  recordCfg.dA        = prefs.getFloat("rda",  recordCfg.dA);
+  recordCfg.dW        = prefs.getFloat("rdw",  recordCfg.dW);
+  motorCap.m1 = prefs.getFloat("capm1", motorCap.m1);
+  motorCap.m2 = prefs.getFloat("capm2", motorCap.m2);
+  motorCap.m3 = prefs.getFloat("capm3", motorCap.m3);
+  prefs.end();
+  Serial.printf("CFG: vib %.0f-%.0f%% A %.2f-%.2f W %.1f-%.1f src=%s | rec %s %.1fs | cap %.0f/%.0f/%.0f%%\n",
+    hapticCfg.minVib, hapticCfg.maxVib, hapticCfg.minA, hapticCfg.maxA, hapticCfg.minW,
+    hapticCfg.maxW, hapticCfg.src ? "W" : "A", recordCfg.mode ? "change" : "interval",
+    recordCfg.intervalS, motorCap.m1, motorCap.m2, motorCap.m3);
+}
+
+void saveHapticCfg() {
+  HapticCfg c = getHaptic();
+  prefs.begin("cfg", false);
+  prefs.putFloat("vmin", c.minVib); prefs.putFloat("vmax", c.maxVib);
+  prefs.putFloat("amin", c.minA);   prefs.putFloat("amax", c.maxA);
+  prefs.putFloat("wmin", c.minW);   prefs.putFloat("wmax", c.maxW);
+  prefs.putUChar("hsrc", c.src);
+  prefs.end();
+}
+void saveRecordCfg() {
+  RecordCfg c = getRecordCfg();
+  prefs.begin("cfg", false);
+  prefs.putUChar("rmode", c.mode); prefs.putFloat("rint", c.intervalS);
+  prefs.putFloat("rdv", c.dV); prefs.putFloat("rda", c.dA); prefs.putFloat("rdw", c.dW);
+  prefs.end();
+}
+void saveMotorCap() {
+  MotorCapCfg c = getCap();
+  prefs.begin("cfg", false);
+  prefs.putFloat("capm1", c.m1); prefs.putFloat("capm2", c.m2); prefs.putFloat("capm3", c.m3);
+  prefs.end();
+}
+
+// ==========================================================================
+// 7. TIME — DS3231 → system clock
+// ==========================================================================
+// The RTC stores LOCAL wall-clock time (the browser sends it already shifted).
+// The ESP32 TZ is UTC, so gmtime_r() of the system clock returns that wall time.
+
+static void setSystemEpoch(uint32_t e) {
+  struct timeval tv = { (time_t)e, 0 };
+  settimeofday(&tv, nullptr);
+}
+
+// Wait for the DS3231's next second tick so the system clock's millisecond
+// phase matches the RTC's seconds (≤ ~1 s, boot / hourly idle resync only).
+static bool syncSystemFromRtc() {
+  if (!rtcAvailable) return false;
+  if (i2cMtx) xSemaphoreTake(i2cMtx, portMAX_DELAY);
+  DateTime a = rtc.now(), b = a;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 1100) {
+    b = rtc.now();
+    if (b.second() != a.second()) break;
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+  if (i2cMtx) xSemaphoreGive(i2cMtx);
+  setSystemEpoch(b.unixtime());
+  return true;
+}
+
+bool initRTC() {
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  Wire.setClock(400000);
+  if (!rtc.begin(&Wire)) { Serial.println("RTC: DS3231 NOT found on I2C!"); return false; }
+  rtcAvailable = true;
+  rtcLostPower = rtc.lostPower();
+  if (rtcLostPower) Serial.println("RTC: lost power — time invalid until synced from the web page.");
+  syncSystemFromRtc();
+  Serial.println("RTC: DS3231 ready, system clock set.");
+  return true;
+}
+
+static void nowParts(struct tm& tm, int& ms) {
+  struct timeval tv; gettimeofday(&tv, nullptr);
+  time_t s = tv.tv_sec; gmtime_r(&s, &tm); ms = tv.tv_usec / 1000;
+}
+static void fileStamp(char* out, size_t n) {
+  struct tm t; int ms; nowParts(t, ms);
+  snprintf(out, n, "%04d%02d%02d-%02d%02d%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+}
+static void displayStamp(char* out, size_t n) {
+  if (!rtcAvailable) { strlcpy(out, "RTC not found", n); return; }
+  struct tm t; int ms; nowParts(t, ms);
+  snprintf(out, n, "%04d-%02d-%02d %02d:%02d:%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+}
+
+// ==========================================================================
+// 8. MOTOR DRIVERS (LEDC RC pulses) — requires arduino-esp32 core 3.x
+// ==========================================================================
+void rcWriteUs(int pin, int us) {
+  us = constrain(us, RC_MIN_US, RC_MAX_US);
+  uint32_t duty = (uint32_t)((uint64_t)us * ((1UL << RC_RES_BITS) - 1) / 20000UL);
+  ledcWrite(pin, duty);
+}
+static const int MOTOR_PIN[3] = { MDDS30_RC1_PIN, RC_M2_PIN, RC_M3_PIN };
+
+float pulseToPct(int us) { return (us - RC_STOP_US) * 100.0f / (RC_MAX_US - RC_STOP_US); }
+
+// Scales a pulse toward STOP by capPct. Single choke point for BT + web.
+int applyMotorCap(int us, float capPct) {
+  capPct = constrain(capPct, 0.0f, 100.0f);
+  return RC_STOP_US + (int)lroundf((us - RC_STOP_US) * (capPct / 100.0f));
+}
+
+// The MDDS30 latches an input error if no valid stop pulse is present when it
+// powers up — call this first thing in setup(). If its ERR LED blinks: set the
+// DIP switches to RC + INDEPENDENT mode (see the old sketch notes), reset it,
+// and power the ESP32 before the driver.
+void motorsInit() {
+  for (int i = 0; i < 3; i++) { ledcAttach(MOTOR_PIN[i], RC_FREQ_HZ, RC_RES_BITS); rcWriteUs(MOTOR_PIN[i], RC_STOP_US); }
+}
+
+static void writeMotor(int i, int us) {
+  if (us == pulseUs[i]) return;
+  pulseUs[i] = us;
+  rcWriteUs(MOTOR_PIN[i], us);
+  livePct[i] = pulseToPct(us);
+}
+
+void stopAllMotors() { for (int i = 0; i < 3; i++) { pulseUs[i] = -1; writeMotor(i, RC_STOP_US); } }
+
+// ==========================================================================
+// 9. PZEM-017 — Modbus RTU (task-based, blocking)
+// ==========================================================================
+// Read Input Registers 0x04 @0x0000 ×8: V×0.01, A×0.01, P×0.1 (32-bit lo/hi),
+// E×1 Wh (32-bit lo/hi).
+
+uint16_t modbusCRC(const uint8_t* d, int n) {
+  uint16_t crc = 0xFFFF;
+  for (int i = 0; i < n; i++) { crc ^= d[i]; for (int b = 0; b < 8; b++) crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1; }
+  return crc;
+}
+
+static bool pzemReadOnce(Pz& out) {
+  uint8_t f[8] = { PZEM_ADDR, 0x04, 0x00, 0x00, 0x00, 0x08, 0, 0 };
+  uint16_t c = modbusCRC(f, 6); f[6] = c & 0xFF; f[7] = c >> 8;
+  while (Serial1.available()) Serial1.read();
+  Serial1.write(f, 8);
+  Serial1.flush();
+
+  uint8_t rx[32]; int n = 0;
+  uint32_t t0 = millis();
+  while (n < 21 && millis() - t0 < PZEM_TIMEOUT_MS) {
+    while (Serial1.available() && n < (int)sizeof(rx)) rx[n++] = Serial1.read();
+    if (n < 21) vTaskDelay(1);                       // yield, never busy-wait
+  }
+  if (n < 21) return false;
+  if (rx[0] != PZEM_ADDR || rx[1] != 0x04 || rx[2] != 0x10) return false;
+  uint16_t crc = modbusCRC(rx, 19);
+  if ((crc & 0xFF) != rx[19] || (crc >> 8) != rx[20]) return false;
+
+  uint16_t r[8];
+  for (int i = 0; i < 8; i++) r[i] = ((uint16_t)rx[3 + i * 2] << 8) | rx[4 + i * 2];
+  out.v = r[0] * 0.01f;
+  out.a = r[1] * 0.01f;
+  out.p = (((uint32_t)r[3] << 16) | r[2]) * 0.1f;
+  out.e = (float)(((uint32_t)r[5] << 16) | r[4]);
+  if (out.v > 320 || out.a > PZEM_RANGE_A * 1.2f || out.p > PZEM_RANGE_W * 1.2f) return false;
+  return true;
+}
+
+void pzemTaskFn(void*) {
+  Serial1.begin(9600, SERIAL_8N2, PZEM_RX_PIN, PZEM_TX_PIN);   // PZEM-017 is 8N2
+  Serial1.setRxBufferSize(256);
+  int fails = 0;
+  TickType_t last = xTaskGetTickCount();
+  for (;;) {
+    Pz n = {};
+    if (pzemReadOnce(n)) {
+      fails = 0;
+      portENTER_CRITICAL(&gMux);
+      pz.v = n.v; pz.a = n.a; pz.p = n.p; pz.e = n.e;
+      pz.have = true; pz.online = true; pz.seq++;
+      portEXIT_CRITICAL(&gMux);
+    } else if (++fails >= PZEM_FAIL_LIMIT) {
+      portENTER_CRITICAL(&gMux);
+      if (pz.online) { pz.online = false; pz.v = pz.a = pz.p = 0; pz.seq++; }
+      portEXIT_CRITICAL(&gMux);
+    }
+    vTaskDelayUntil(&last, pdMS_TO_TICKS(PZEM_POLL_MS));
+  }
+}
+
+// ==========================================================================
+// 10. HAPTIC MAPPING
+// ==========================================================================
+// source < min → 0 (silent); at min → minVib; ≥ max → maxVib; linear between.
+float hapticPct(const Pz& s, const HapticCfg& h) {
+  if (!s.online) return 0.0f;
+  float val = h.src ? s.p : s.a, lo = h.src ? h.minW : h.minA, hi = h.src ? h.maxW : h.maxA;
+  if (hi <= lo || val < lo) return 0.0f;
+  if (val >= hi) return h.maxVib;
+  return h.minVib + (val - lo) / (hi - lo) * (h.maxVib - h.minVib);
+}
+uint8_t pctToMotor(float pct) {
+  if (pct <= 0.0f) return 0;
+  if (pct >= 100.0f) return 255;
+  return (uint8_t)(pct * 2.55f + 0.5f);
+}
+
+// ==========================================================================
+// 11. STORAGE + RECORDING (logger task owns everything in this section)
+// ==========================================================================
+static File     recFH;
+static char*    wbuf = nullptr;
+static size_t   wlen = 0, wcap = 0;
+static uint32_t lastFlushMs = 0;
+static int64_t  nextDueUs = 0;
+static Pz       lastLogged = {};
+static bool     haveLogged = false;
+static uint32_t lastSeqSeen = 0;
+static uint32_t lastSpaceChk = 0;
+
+static void refreshUsage() {
+  if (flashMounted) { storUsed[ST_FLASH] = LittleFS.usedBytes(); storTotal[ST_FLASH] = LittleFS.totalBytes(); }
+  if (sdMounted)    { storUsed[ST_SD] = SD_MMC.usedBytes();      storTotal[ST_SD] = SD_MMC.totalBytes(); }
+}
+
+static void unmountSd() {
+  sdMounted = false; storUsed[ST_SD] = storTotal[ST_SD] = 0;
+  SD_MMC.end();
+  Serial.println("SD: unmounted.");
+}
+
+static bool tryMountSd() {
+  SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN);        // 1-bit bus
+  if (!SD_MMC.begin("/sdcard", true) || SD_MMC.cardType() == CARD_NONE) { SD_MMC.end(); return false; }
+  sdMounted = true;
+  refreshUsage();
+  Serial.printf("SD: mounted, %llu MB card.\n", SD_MMC.cardSize() / (1024ULL * 1024ULL));
+  return true;
+}
+
+static void storageMaintain() {
+  static uint32_t lastTry = 0, lastProbe = 0, lastUse = 0, lastFlashTry = 0;
+  uint32_t now = millis();
+
+  if (!flashMounted && now - lastFlashTry > 10000) {
+    lastFlashTry = now;
+    flashMounted = LittleFS.begin(true);                    // format on first use
+    Serial.println(flashMounted ? "FLASH: LittleFS mounted." : "FLASH: LittleFS mount FAILED");
+  }
+  if (!sdMounted) {
+    if (now - lastTry >= SD_RETRY_MS) { lastTry = now; tryMountSd(); }
+  } else if (recState == 0 && now - lastProbe >= 2000) {    // detect removal while idle
+    lastProbe = now;
+    File r = SD_MMC.open("/");
+    if (!r || !r.isDirectory()) unmountSd();
+    if (r) r.close();
+  }
+  if (now - lastUse >= 5000) { lastUse = now; refreshUsage(); }
+}
+
+static bool bufFlush() {
+  if (!recFH) return false;
+  bool ok = true;
+  if (wlen) { ok = (recFH.write((const uint8_t*)wbuf, wlen) == wlen); wlen = 0; }
+  if (ok) recFH.flush();
+  lastFlushMs = millis();
+  return ok;
+}
+static bool bufAppend(const char* s, size_t n) {
+  if (wlen + n > wcap && !bufFlush()) return false;
+  memcpy(wbuf + wlen, s, n); wlen += n; return true;
+}
+
+static void recClose() {
+  if (recFH) { bufFlush(); recFH.close(); }
+  wlen = 0; recState = 0;
+  portENTER_CRITICAL(&gMux); recFileName[0] = 0; portEXIT_CRITICAL(&gMux);
+  recStore = -1;
+}
+
+// Storage died or filled mid-recording
+static void recAbort(const char* why, bool storageDead) {
+  int s = recStore;
+  if (recFH) recFH.close();
+  wlen = 0; recState = 0;
+  portENTER_CRITICAL(&gMux); recFileName[0] = 0; portEXIT_CRITICAL(&gMux);
+  recStore = -1;
+  setRecErr(why);
+  pendingFb = FB_REC_STOP_ERR;
+  Serial.printf("REC: aborted — %s\n", why);
+  if (storageDead && s == ST_SD) unmountSd();
+}
+
+static bool recStart() {
+  if (recState != 0)  { setRecErr("Already recording"); return false; }
+  if (!rtcAvailable)  { setRecErr("RTC not found — cannot name the file"); return false; }
+  int s = sdMounted ? ST_SD : (flashMounted ? ST_FLASH : -1);
+  if (s < 0)          { setRecErr("No storage (SD card / flash) available"); return false; }
+  refreshUsage();
+  if (storTotal[s] - storUsed[s] < MIN_FREE_BYTES) { setRecErr("Storage is full"); return false; }
+
+  fs::FS& fs = storeFS(s);
+  char stamp[24]; fileStamp(stamp, sizeof(stamp));
+  char path[48];
+  snprintf(path, sizeof(path), "/%s.csv", stamp);
+  for (int i = 1; fs.exists(path) && i < 100; i++) snprintf(path, sizeof(path), "/%s-%d.csv", stamp, i);
+
+  recFH = fs.open(path, FILE_WRITE);
+  if (!recFH) {
+    setRecErr(s == ST_SD ? "Cannot create file on SD card" : "Cannot create file on flash");
+    if (s == ST_SD) unmountSd();
+    return false;
+  }
+  wlen = 0;
+  const char* hdr = "Time,Voltage(V),Current(A),Power(W),Haptic(%),M1(%),M2(%),M3(%)\n";
+  bufAppend(hdr, strlen(hdr));
+  if (!bufFlush()) { recFH.close(); setRecErr("Write failed"); if (s == ST_SD) unmountSd(); return false; }
+
+  portENTER_CRITICAL(&gMux); strlcpy(recFileName, path + 1, sizeof(recFileName)); recErr[0] = 0; portEXIT_CRITICAL(&gMux);
+  recStore = s; haveLogged = false; nextDueUs = 0; lastSeqSeen = pzGet().seq;
+  lastSpaceChk = millis();
+  recState = 1;
+  Serial.printf("REC: started → %s on %s\n", path, s == ST_SD ? "SD" : "FLASH");
+  return true;
+}
+
+static bool recHandle(RecAction a) {
+  switch (a) {
+    case REC_START:  return recStart();
+    case REC_PAUSE:  if (recState != 1) return false; bufFlush(); recState = 2; return true;
+    case REC_RESUME: if (recState != 2) return false; nextDueUs = 0; recState = 1; return true;
+    case REC_TOGGLE_PAUSE:
+      if (recState == 1) { bufFlush(); recState = 2; return true; }
+      if (recState == 2) { nextDueUs = 0; recState = 1; return true; }
+      return false;
+    case REC_STOP:
+      if (recState == 0) { setRecErr("Not recording"); return false; }
+      recClose(); Serial.println("REC: stopped."); return true;
+  }
+  return false;
+}
+
+static void writeRow(const Pz& s) {
+  struct tm t; int ms; nowParts(t, ms);
+  char line[112];
+  int n = snprintf(line, sizeof(line), "%02d:%02d:%02d.%03d,%.2f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f\n",
+    t.tm_hour, t.tm_min, t.tm_sec, ms, s.v, s.a, s.p, (float)rumblePct,
+    (float)livePct[0], (float)livePct[1], (float)livePct[2]);
+  if (!bufAppend(line, n)) { recAbort("Write failed — storage removed?", true); return; }
+  lastLogged = s; haveLogged = true;
+}
+
+static void recordStep() {
+  if (recState == 0) return;
+  uint32_t now = millis();
+
+  if (recState == 1) {
+    Pz s = pzGet();
+    if (s.have) {
+      RecordCfg c = getRecordCfg();
+      if (c.mode == 0) {                                   // fixed interval, drift-free
+        int64_t nowUs = esp_timer_get_time();
+        int64_t iv = (int64_t)(c.intervalS * 1e6f);
+        if (nextDueUs == 0 || nowUs >= nextDueUs) {
+          writeRow(s);
+          nextDueUs = (nextDueUs == 0 || nowUs - nextDueUs > iv) ? nowUs + iv : nextDueUs + iv;
+        }
+      } else if (s.seq != lastSeqSeen) {                   // on-change: every fresh sample
+        lastSeqSeen = s.seq;
+        if (!haveLogged || fabsf(s.v - lastLogged.v) >= c.dV || fabsf(s.a - lastLogged.a) >= c.dA ||
+            fabsf(s.p - lastLogged.p) >= c.dW) writeRow(s);
+      }
+    }
+  }
+  if (recState != 0 && now - lastFlushMs >= LOG_FLUSH_MS) {
+    if (!bufFlush()) { recAbort("Write failed — storage removed?", true); return; }
+  }
+  if (recState != 0 && now - lastSpaceChk >= 5000) {
+    lastSpaceChk = now; refreshUsage();
+    int s = recStore;
+    if (s >= 0 && storTotal[s] - storUsed[s] < MIN_FREE_BYTES / 2) recAbort("Storage full — recording stopped", false);
+  }
+}
+
+void loggerTaskFn(void*) {
+  wcap = LOG_BUF_BYTES;
+  wbuf = (char*)ps_malloc(wcap);                           // 8 MB OPI PSRAM
+  if (!wbuf) { wcap = 4096; wbuf = (char*)malloc(wcap); }
+  Serial.printf("LOG: write buffer %u bytes (%s)\n", (unsigned)wcap, wcap == LOG_BUF_BYTES ? "PSRAM" : "heap");
+
+  uint32_t lastRtcSync = millis();
+  for (;;) {
+    RecReq rq;
+    if (xQueueReceive(recQ, &rq, pdMS_TO_TICKS(10)) == pdTRUE) {
+      bool ok = recHandle(rq.act);
+      if (rq.fromPad) pendingFb = rq.act == REC_START ? (ok ? FB_REC_START_OK : FB_REC_START_ERR)
+                                                      : (ok ? FB_REC_STOP_OK  : FB_REC_STOP_ERR);
+      recReplyOk = ok; recReplyId = rq.id;
+      xSemaphoreGive(recDone);
+    }
+    storageMaintain();
+    recordStep();
+    if (recState == 0 && rtcAvailable && millis() - lastRtcSync > 3600000UL) {
+      lastRtcSync = millis(); syncSystemFromRtc();
+    }
+  }
+}
+
+// Post a recording command. wait=true blocks until the logger answered.
+bool recRequest(RecAction a, bool wait, bool fromPad = false) {
+  if (!wait) {
+    RecReq rq = { a, fromPad, 0 };
+    return xQueueSend(recQ, &rq, 0) == pdTRUE;
+  }
+  xSemaphoreTake(recReqMtx, portMAX_DELAY);
+  while (xSemaphoreTake(recDone, 0) == pdTRUE) {}           // drain stale replies
+  RecReq rq = { a, fromPad, recNextId++ };
+  bool ok = false;
+  if (xQueueSend(recQ, &rq, pdMS_TO_TICKS(200)) == pdTRUE) {
+    uint32_t t0 = millis();
+    while (millis() - t0 < 5000) {
+      if (xSemaphoreTake(recDone, pdMS_TO_TICKS(100)) == pdTRUE && recReplyId == rq.id) { ok = recReplyOk; break; }
+    }
+  }
+  xSemaphoreGive(recReqMtx);
+  return ok;
+}
+
+// ==========================================================================
+// 12. CONTROLLER FEEDBACK (Xbox 1914: no RGB LED → Guide LED + rumble patterns)
+// ==========================================================================
+void startFeedback(FbPattern p) { fbPattern = p; fbStartMs = millis(); fbLastStep = 0; fbStep = 0; }
+
+void feedbackTask() {
+  if (fbPattern == FB_NONE || !myController) return;
+  uint32_t now = millis(), el = now - fbStartMs;
+  switch (fbPattern) {
+    case FB_REC_START_OK:
+      if (fbStep == 0) { myController->setPlayerLEDs(0x0F); myController->playDualRumble(0, 150, 0x90, 0x90); fbStep = 1; fbLastStep = now; }
+      else if (fbStep == 1 && now - fbLastStep >= 250) { myController->playDualRumble(0, 150, 0x90, 0x90); fbStep = 2; }
+      if (el >= 600) fbPattern = FB_NONE;
+      break;
+    case FB_REC_STOP_OK:
+      if (now - fbLastStep >= 220 && fbStep < 6) {
+        fbLastStep = now;
+        if (fbStep % 2 == 0) myController->playDualRumble(0, 120, 0x50, 0x50);
+        myController->setPlayerLEDs((fbStep % 2) ? 0x0F : 0x00);
+        fbStep++;
+      }
+      if (el >= 1400) { myController->setPlayerLEDs(0x0F); fbPattern = FB_NONE; }
+      break;
+    case FB_REC_START_ERR:
+    case FB_REC_STOP_ERR:
+      if (now - fbLastStep >= 250) {
+        fbLastStep = now;
+        if (fbStep % 2 == 0) myController->playDualRumble(0, 200, 0xFF, 0xFF);
+        myController->setPlayerLEDs((fbStep % 2) ? 0x0F : 0x00);
+        fbStep++;
+      }
+      if (el >= 5000) { myController->setPlayerLEDs(0x0F); fbPattern = FB_NONE; }
+      break;
+    default: fbPattern = FB_NONE;
+  }
+}
+
+// ==========================================================================
+// 13. CONTROL TASK — runs in loop() (Bluepad32 must be driven from one task)
+// ==========================================================================
+void onConnectedController(ControllerPtr ctl) {
+  if (myController) { ctl->disconnect(); return; }          // single-pad firmware
+  myController = ctl; ctlConnected = true; lastGamepadDataMs = millis();
+  ctl->setPlayerLEDs(0x0F);
+  ctl->playDualRumble(0, 200, 0x40, 0x00);
+  ctl->playDualRumble(250, 200, 0x80, 0x40);
+  Serial.println("BT: controller connected.");
+}
+void onDisconnectedController(ControllerPtr ctl) {
+  if (myController == ctl) { myController = nullptr; ctlConnected = false; fbPattern = FB_NONE; }
+  Serial.println("BT: controller disconnected — motors follow web input / stop.");
+  // Recording keeps running through a dropout.
+}
+
+// Gamepad → Cmd. Returns true if the pad is fresh enough to trust.
+static bool readGamepad(Cmd& c) {
+  static bool lastA = false, lastB = false, lastL = false;
+  c = {0, 0, 0};
+  if (!myController || !myController->isConnected() || !myController->isGamepad()) return false;
+  uint32_t now = millis();
+  if (myController->hasData()) lastGamepadDataMs = now;
+  if (now - lastGamepadDataMs > GAMEPAD_DATA_TIMEOUT_MS) return false;   // out-of-range failsafe
+
+  bool y = myController->y(), x = myController->x();
+  c.m1 = (y && !x) ? 1 : (x && !y) ? -1 : 0;
+
+  // Right stick: dominant axis wins, so a diagonal never drives both M2 and M3.
+  int rx = myController->axisRX(), ry = myController->axisRY();   // ±512, up = negative
+  if (abs(rx) < STICK_DEADZONE) rx = 0;
+  if (abs(ry) < STICK_DEADZONE) ry = 0;
+  if (abs(ry) >= abs(rx)) c.m2 = constrain(-ry * 100 / 512, -100, 100);
+  else                    c.m3 = constrain( rx * 100 / 512, -100, 100);
+
+  bool a = myController->a(), b = myController->b(), l = myController->l1();
+  if (a && !lastA) recRequest(REC_START, false, true);
+  if (b && !lastB) recRequest(REC_STOP, false, true);
+  if (l && !lastL) recRequest(REC_TOGGLE_PAUSE, false, true);
+  lastA = a; lastB = b; lastL = l;
+  return true;
+}
+
+static void controlStep() {
+  uint32_t now = millis();
+
+  Cmd pad; readGamepad(pad);
+  bool padActive = pad.m1 || pad.m2 || pad.m3;
+
+  Cmd web; uint32_t stamp;
+  portENTER_CRITICAL(&gMux); web = webCmd; stamp = webCmdStampMs; portEXIT_CRITICAL(&gMux);
+  if (now - stamp > WEB_MOTOR_TIMEOUT_MS) web = {0, 0, 0};   // dead-man's switch
+
+  const Cmd& use = padActive ? pad : web;                    // pad wins when touched
+  ctlOwns = padActive;
+
+  MotorCapCfg cap = getCap();
+  writeMotor(0, applyMotorCap(RC_STOP_US + use.m1 * 500, cap.m1));
+  writeMotor(1, applyMotorCap(RC_STOP_US + use.m2 * 5,   cap.m2));
+  writeMotor(2, applyMotorCap(RC_STOP_US + use.m3 * 5,   cap.m3));
+
+  // Haptic % + rumble on a 10 Hz timer (the pad only reports on movement,
+  // so never gate rumble on hasData()).
+  static uint32_t lastRumble = 0;
+  if (now - lastRumble >= RUMBLE_UPDATE_MS) {
+    lastRumble = now;
+    rumblePct = hapticPct(pzGet(), getHaptic());
+    if (myController && myController->isConnected() && fbPattern == FB_NONE) {
+      uint8_t m = pctToMotor(rumblePct);
+      if (m > 0) myController->playDualRumble(0, RUMBLE_UPDATE_MS + 20, m, m);
+    }
+  }
+
+  uint8_t fb = pendingFb;                                    // set by logger task
+  if (fb != FB_NONE) { pendingFb = FB_NONE; if (myController) startFeedback((FbPattern)fb); }
+  feedbackTask();
+}
+
+// NeoPixel: blue blink = no pad · green = pad connected · red = recording ·
+// amber = paused. Low brightness on purpose.
+static void statusLedTask() {
+  static uint32_t last = 0; static bool ph = false;
+  uint32_t now = millis();
+  if (now - last < 250) return;
+  last = now; ph = !ph;
+  uint8_t r = 0, g = 0, b = 0;
+  if (recState == 1) { r = ph ? 24 : 6; }
+  else if (recState == 2) { r = 16; g = 8; }
+  else if (ctlConnected)  { g = 10; }
+  else                    { b = ph ? 12 : 1; }
+  neopixelWrite(STATUS_LED_PIN, r, g, b);
+}
+
+// ==========================================================================
+// 14. WEB: JSON builders, WebSocket, REST
+// ==========================================================================
+static size_t buildStatus(char* buf, size_t n) {
+  Pz s = pzGet();
+  char tstr[32]; displayStamp(tstr, sizeof(tstr));
+  char rf[40], re[64];
+  portENTER_CRITICAL(&gMux); strlcpy(rf, recFileName, sizeof(rf)); strlcpy(re, recErr, sizeof(re)); portEXIT_CRITICAL(&gMux);
+  int tgt = sdMounted ? ST_SD : (flashMounted ? ST_FLASH : -1);
+  return snprintf(buf, n,
+    "{\"t\":\"%s\",\"rok\":%d,\"rlost\":%d,\"pz\":%d,\"v\":%.2f,\"a\":%.3f,\"w\":%.1f,\"e\":%.0f,\"hp\":%.1f,"
+    "\"m\":[%.0f,%.0f,%.0f],\"ca\":%d,\"co\":%d,\"rs\":%d,\"rf\":\"%s\",\"re\":\"%s\",\"tg\":%d,"
+    "\"sd\":%d,\"fl\":%d,\"su\":%llu,\"st\":%llu,\"fu\":%llu,\"ft\":%llu}",
+    tstr, rtcAvailable, rtcLostPower, s.online, s.v, s.a, s.p, s.e, (float)rumblePct,
+    (float)livePct[0], (float)livePct[1], (float)livePct[2], (int)ctlConnected, (int)ctlOwns,
+    (int)recState, rf, re, tgt, (int)sdMounted, (int)flashMounted,
+    (unsigned long long)storUsed[ST_SD], (unsigned long long)storTotal[ST_SD],
+    (unsigned long long)storUsed[ST_FLASH], (unsigned long long)storTotal[ST_FLASH]);
+}
+
+static void sendJson(AsyncWebServerRequest* r, const String& j) {
+  AsyncWebServerResponse* res = r->beginResponse(200, "application/json", j);
+  res->addHeader("Cache-Control", "no-store");
+  r->send(res);
+}
+static String arg(AsyncWebServerRequest* r, const char* k) {
+  return r->hasParam(k) ? r->getParam(k)->value() : String("");
+}
+
+// ---- WebSocket: "m,<m1>,<m2>,<m3>" motor frame, "p,<ts>" ping (echoed) ----
+static void onWsEvent(AsyncWebSocket*, AsyncWebSocketClient* c, AwsEventType type, void* a, uint8_t* data, size_t len) {
+  if (type == WS_EVT_DISCONNECT) {
+    portENTER_CRITICAL(&gMux); webCmd = {0, 0, 0}; portEXIT_CRITICAL(&gMux);
+    return;
+  }
+  if (type != WS_EVT_DATA) return;
+  AwsFrameInfo* info = (AwsFrameInfo*)a;
+  if (!(info->final && info->index == 0 && info->len == len && info->opcode == WS_TEXT) || len == 0 || len > 40) return;
+
+  char msg[48]; memcpy(msg, data, len); msg[len] = 0;
+  if (msg[0] == 'm') {
+    int m1, m2, m3;
+    if (sscanf(msg, "m,%d,%d,%d", &m1, &m2, &m3) == 3) {
+      Cmd cm = { (int8_t)constrain(m1, -1, 1), (int16_t)constrain(m2, -100, 100), (int16_t)constrain(m3, -100, 100) };
+      portENTER_CRITICAL(&gMux); webCmd = cm; webCmdStampMs = millis(); portEXIT_CRITICAL(&gMux);
+    }
+  } else if (msg[0] == 'p') {
+    c->text(msg);                                           // latency probe
+  }
+}
+
+void telemetryTaskFn(void*) {
+  char b[760];
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(TELEMETRY_MS));
+    ws.cleanupClients();
+    if (ws.count() && ws.availableForWriteAll()) { size_t n = buildStatus(b, sizeof(b)); ws.textAll(b, n); }
+  }
+}
+
+static void handleStatus(AsyncWebServerRequest* r) {
+  char b[760]; buildStatus(b, sizeof(b)); sendJson(r, b);
+}
+
+static void handleCfg(AsyncWebServerRequest* r) {
+  HapticCfg h = getHaptic(); RecordCfg c = getRecordCfg(); MotorCapCfg m = getCap();
+  char b[420];
+  snprintf(b, sizeof(b),
+    "{\"vmin\":%.0f,\"vmax\":%.0f,\"amin\":%.2f,\"amax\":%.2f,\"wmin\":%.1f,\"wmax\":%.1f,\"hsrc\":%d,"
+    "\"rmode\":%d,\"rint\":%.1f,\"rdv\":%.2f,\"rda\":%.3f,\"rdw\":%.2f,\"capm1\":%.0f,\"capm2\":%.0f,\"capm3\":%.0f}",
+    h.minVib, h.maxVib, h.minA, h.maxA, h.minW, h.maxW, h.src, c.mode, c.intervalS, c.dV, c.dA, c.dW, m.m1, m.m2, m.m3);
+  sendJson(r, b);
+}
+
+// GET /synctime?epoch=<seconds shifted to LOCAL wall-clock by the browser>
+static void handleSyncTime(AsyncWebServerRequest* r) {
+  if (!rtcAvailable) { sendJson(r, "{\"ok\":false,\"err\":\"RTC not found\"}"); return; }
+  uint32_t e = (uint32_t)strtoul(arg(r, "epoch").c_str(), nullptr, 10);
+  if (e < 1600000000UL) { sendJson(r, "{\"ok\":false,\"err\":\"bad epoch\"}"); return; }
+  if (recState != 0)    { sendJson(r, "{\"ok\":false,\"err\":\"Stop recording before syncing the clock\"}"); return; }
+  xSemaphoreTake(i2cMtx, portMAX_DELAY); rtc.adjust(DateTime(e)); xSemaphoreGive(i2cMtx);
+  setSystemEpoch(e); rtcLostPower = false;
+  char t[32]; displayStamp(t, sizeof(t));
+  sendJson(r, String("{\"ok\":true,\"time\":\"") + t + "\"}");
+}
+
+static void handleReboot(AsyncWebServerRequest* r) {
+  sendJson(r, "{\"ok\":true}");
+  rebootAtMs = millis() + 500;
+}
+
+static void handleSetHaptic(AsyncWebServerRequest* r) {
+  float vmin = arg(r, "vmin").toFloat(), vmax = arg(r, "vmax").toFloat();
+  float amin = arg(r, "amin").toFloat(), amax = arg(r, "amax").toFloat();
+  float wmin = arg(r, "wmin").toFloat(), wmax = arg(r, "wmax").toFloat();
+  int src = arg(r, "src").toInt();
+  if (vmin < 0 || vmax > 100 || vmin >= vmax || amin < 0 || amin >= amax || amax > PZEM_RANGE_A ||
+      wmin < 0 || wmin >= wmax || wmax > PZEM_RANGE_W || (src != 0 && src != 1)) {
+    sendJson(r, "{\"ok\":false,\"err\":\"Min must be lower than Max (A \\u2264 100, W \\u2264 30000)\"}");
+    return;
+  }
+  portENTER_CRITICAL(&gMux); hapticCfg = { vmin, vmax, amin, amax, wmin, wmax, (uint8_t)src }; portEXIT_CRITICAL(&gMux);
+  saveHapticCfg();
+  sendJson(r, "{\"ok\":true}");
+}
+
+static void handleSetMotorCap(AsyncWebServerRequest* r) {
+  float m1 = arg(r, "m1").toFloat(), m2 = arg(r, "m2").toFloat(), m3 = arg(r, "m3").toFloat();
+  if (m1 < 1 || m1 > 100 || m2 < 1 || m2 > 100 || m3 < 1 || m3 > 100) {
+    sendJson(r, "{\"ok\":false,\"err\":\"Each cap must be 1\\u2013100%\"}"); return;
+  }
+  portENTER_CRITICAL(&gMux); motorCap = { m1, m2, m3 }; portEXIT_CRITICAL(&gMux);
+  saveMotorCap();
+  sendJson(r, "{\"ok\":true}");
+}
+
+static void handleSetRecord(AsyncWebServerRequest* r) {
+  int mode = arg(r, "mode").toInt();
+  float iv = arg(r, "interval").toFloat(), dv = arg(r, "dv").toFloat(), da = arg(r, "da").toFloat(), dw = arg(r, "dw").toFloat();
+  if ((mode != 0 && mode != 1) || iv < REC_INTERVAL_MIN_S || iv > REC_INTERVAL_MAX_S || dv < 0 || da < 0 || dw < 0) {
+    sendJson(r, "{\"ok\":false,\"err\":\"Interval must be 0.2\\u201360 s, thresholds \\u2265 0\"}"); return;
+  }
+  portENTER_CRITICAL(&gMux); recordCfg = { (uint8_t)mode, iv, dv, da, dw }; portEXIT_CRITICAL(&gMux);
+  saveRecordCfg();
+  sendJson(r, "{\"ok\":true}");
+}
+
+static void handleRecordCtl(AsyncWebServerRequest* r) {
+  String a = arg(r, "action");
+  RecAction act;
+  if      (a == "start")  act = REC_START;
+  else if (a == "pause")  act = REC_PAUSE;
+  else if (a == "resume") act = REC_RESUME;
+  else if (a == "stop")   act = REC_STOP;
+  else { sendJson(r, "{\"ok\":false,\"err\":\"bad action\"}"); return; }
+  bool ok = recRequest(act, true);
+  char e[64]; portENTER_CRITICAL(&gMux); strlcpy(e, recErr, sizeof(e)); portEXIT_CRITICAL(&gMux);
+  sendJson(r, ok ? String("{\"ok\":true}") : String("{\"ok\":false,\"err\":\"") + (e[0] ? e : "Action failed") + "\"}");
+}
+
+// ---- Files ----------------------------------------------------------------
+static bool safeCsvName(const String& n) {
+  if (n.length() < 5 || n.length() > 36 || !n.endsWith(".csv")) return false;
+  for (size_t i = 0; i < n.length(); i++) {
+    char c = n[i];
+    if (!(isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.')) return false;
+  }
+  return n.indexOf("..") < 0;
+}
+static bool storeOk(int s) { return s == ST_SD ? sdMounted : flashMounted; }
+
+static void handleFiles(AsyncWebServerRequest* r) {
+  String j = "[";
+  bool first = true;
+  char rf[40]; portENTER_CRITICAL(&gMux); strlcpy(rf, recFileName, sizeof(rf)); portEXIT_CRITICAL(&gMux);
+  for (int s = 0; s < 2; s++) {
+    if (!storeOk(s)) continue;
+    File root = storeFS(s).open("/");
+    if (!root || !root.isDirectory()) continue;
+    File f = root.openNextFile();
+    while (f) {
+      if (!f.isDirectory()) {
+        String name = f.name();
+        if (name.startsWith("/")) name = name.substring(1);
+        if (name.endsWith(".csv") && safeCsvName(name)) {
+          bool active = (recState != 0 && recStore == s && name == rf);
+          if (!first) j += ",";
+          first = false;
+          j += "{\"n\":\"" + name + "\",\"s\":" + String((unsigned long)f.size()) + ",\"d\":" + String(s) + ",\"r\":" + (active ? "1" : "0") + "}";
+        }
+      }
+      f = root.openNextFile();
+    }
+  }
+  j += "]";
+  sendJson(r, j);
+}
+
+static void handleDownload(AsyncWebServerRequest* r) {
+  String n = arg(r, "f"); int s = arg(r, "d").toInt();
+  if (!safeCsvName(n) || (s != 0 && s != 1) || !storeOk(s) || !storeFS(s).exists("/" + n)) { r->send(404, "text/plain", "Not found"); return; }
+  r->send(storeFS(s), "/" + n, "text/csv", true);
+}
+
+static void handleDelete(AsyncWebServerRequest* r) {
+  String n = arg(r, "f"); int s = arg(r, "d").toInt();
+  char rf[40]; portENTER_CRITICAL(&gMux); strlcpy(rf, recFileName, sizeof(rf)); portEXIT_CRITICAL(&gMux);
+  if (!safeCsvName(n) || (s != 0 && s != 1) || !storeOk(s) || !storeFS(s).exists("/" + n) ||
+      (recState != 0 && recStore == s && n == rf)) { sendJson(r, "{\"ok\":false}"); return; }
+  bool ok = storeFS(s).remove("/" + n);
+  sendJson(r, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+}
+
+static void startWeb() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL, 0, AP_MAX_CONN);
+  Serial.printf("WiFi: AP \"%s\" pass \"%s\" → http://%s/\n", AP_SSID, AP_PASS, WiFi.softAPIP().toString().c_str());
+
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest* r) {
+    AsyncWebServerResponse* res = r->beginResponse(200, "text/html", PAGE_HTML);   // PROGMEM is memory-mapped on S3
+    res->addHeader("Cache-Control", "no-cache");
+    r->send(res);
+  });
+  server.on("/status",      HTTP_GET, handleStatus);
+  server.on("/cfg",         HTTP_GET, handleCfg);
+  server.on("/synctime",    HTTP_GET, handleSyncTime);
+  server.on("/reboot",      HTTP_GET, handleReboot);
+  server.on("/sethaptic",   HTTP_GET, handleSetHaptic);
+  server.on("/setmotorcap", HTTP_GET, handleSetMotorCap);
+  server.on("/setrecord",   HTTP_GET, handleSetRecord);
+  server.on("/recordctl",   HTTP_GET, handleRecordCtl);
+  server.on("/files",       HTTP_GET, handleFiles);
+  server.on("/download",    HTTP_GET, handleDownload);
+  server.on("/delete",      HTTP_GET, handleDelete);
+  server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest* r) { r->send(204); });
+  server.onNotFound([](AsyncWebServerRequest* r) { r->send(404, "text/plain", "Not found"); });
+  server.begin();
+  Serial.println("WEB: server started.");
+}
+
+// ==========================================================================
+// 15. SETUP / LOOP
+// ==========================================================================
+void setup() {
+  motorsInit();                                    // stop pulses FIRST (MDDS30 power-up rule)
+  Serial.begin(115200);
+  vTaskPrioritySet(nullptr, CONTROL_PRIO);         // loop() = control task
+  Serial.println("\n=== HapticDC v2 (ESP32-S3) ===");
+  Serial.printf("PSRAM: %u KB free\n", (unsigned)(ESP.getFreePsram() / 1024));
+
+  // Quiet the SD driver while polling for a card that isn't there.
+  const char* noisy[] = { "sdmmc_common", "sdmmc_cmd", "sdmmc_init", "sdmmc_sd", "sdmmc_req", "vfs_fat_sdmmc", "diskio_sdmmc", "sdspi_host" };
+  for (auto t : noisy) esp_log_level_set(t, ESP_LOG_NONE);
+
+  i2cMtx    = xSemaphoreCreateMutex();
+  recReqMtx = xSemaphoreCreateMutex();
+  recDone   = xSemaphoreCreateBinary();
+  recQ      = xQueueCreate(8, sizeof(RecReq));
+
+  loadConfig();
+  initRTC();
+
+  BP32.setup(&onConnectedController, &onDisconnectedController);
+  BP32.enableVirtualDevice(false);
+  // BP32.forgetBluetoothKeys();   // uncomment once to force fresh pairing
+  startWeb();
+
+  xTaskCreatePinnedToCore(pzemTaskFn,      "pzem",   4096, nullptr, PZEM_PRIO,   nullptr, 0);
+  xTaskCreatePinnedToCore(loggerTaskFn,    "logger", 8192, nullptr, LOGGER_PRIO, nullptr, 0);
+  xTaskCreatePinnedToCore(telemetryTaskFn, "telem",  4096, nullptr, TELEM_PRIO,  nullptr, 0);
+  Serial.println("Ready. Hold the Xbox pairing button, or open the web UI.");
+}
+
+void loop() {
+  BP32.update();
+  controlStep();
+  statusLedTask();
+
+  if (rebootAtMs && millis() >= rebootAtMs) {
+    stopAllMotors();
+    delay(50);
+    ESP.restart();
+  }
+  vTaskDelay(pdMS_TO_TICKS(5));                    // 200 Hz control loop; lets BT task run
+}
