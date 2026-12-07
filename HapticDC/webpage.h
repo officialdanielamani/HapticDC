@@ -3,6 +3,7 @@
  *
  * Served from flash over the ESP32's own softAP — no internet, no CDN, system fonts.
  *
+ * Only served in WiFi mode (Bluetooth is off then). Reboot returns to the pad search.
  * What's different from the WROOM version:
  *   - ONE persistent WebSocket (/ws) carries everything time-critical:
  *       page → board   "m,<m1>,<m2>,<m3>"  motor command, every 40 ms while a
@@ -145,14 +146,13 @@ const char PAGE_HTML[] PROGMEM = R"HTMLPAGE(
     <div class="badges">
       <span class="badge" id="bLink">connecting&hellip;</span>
       <span class="badge" id="bRtt">-- ms</span>
-      <span class="badge" id="bPad">no controller</span>
+      <span class="badge ok" id="bPad">WiFi mode &middot; Bluetooth off</span>
     </div>
   </div>
 
   <!-- 1. CONTROL -->
   <div class="card">
     <h2>Web control</h2>
-    <div class="notice" id="padNote">Xbox controller is driving the motors &mdash; web input is ignored until it is released.</div>
 
     <div class="m1row">
       <div>
@@ -219,7 +219,8 @@ const char PAGE_HTML[] PROGMEM = R"HTMLPAGE(
       <div class="msg" id="rmsg"></div>
     </div>
     <div class="sub" style="margin-top:10px">
-      Controller: <b>A</b> start, <b>B</b> stop, <b>LB</b> pause/resume &mdash; same session as the buttons above.
+      In Bluetooth mode the controller does the same with <b>A</b> start, <b>B</b> stop, <b>LB</b> pause/resume
+      (no web server runs then &mdash; reboot from here to go back to the pad search).
       Uses the microSD card when one is detected, otherwise internal flash.
       CSV: Time, Voltage, Current, Power, Haptic%, M1%, M2%, M3%.
     </div>
@@ -395,11 +396,6 @@ function telemetry(s){
   $('ap2').textContent = 'M2 ' + s.m[1] + '%';
   $('ap3').textContent = 'M3 ' + s.m[2] + '%';
 
-  var bp = $('bPad');
-  bp.textContent = s.ca ? 'controller' : 'no controller';
-  bp.className = 'badge ' + (s.ca ? 'ok' : '');
-  $('padNote').classList.toggle('show', !!s.co);
-
   recState = s.rs; sdOk = !!s.sd;
   recUI(s.rf);
   var tg = s.tg === 0 ? 'SD card' : s.tg === 1 ? 'internal flash (no SD card)' : 'NOTHING — no storage';
@@ -528,8 +524,9 @@ function syncTime(){
     .then(function(j){ alert(j.ok ? 'RTC synced: ' + j.time : 'Sync failed: ' + j.err); });
 }
 function reboot(){
-  if(!confirm('Reboot the ESP32? Motors stop; the page reconnects by itself.')) return;
+  if(!confirm('Reboot the ESP32? WiFi turns off while it searches for the Xbox controller for 1 minute. If no controller is found, WiFi comes back.')) return;
   fetch('/reboot');
+  document.body.innerHTML = '<div style="padding:40px;text-align:center;font-family:sans-serif">Rebooting&hellip; searching for the Xbox controller for 1 minute. If none is found, reconnect to the <b>XboxHapticLogger</b> WiFi and reload this page.</div>';
 }
 
 loadCfg(); loadFiles(); connect();

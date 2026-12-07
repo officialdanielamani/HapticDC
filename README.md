@@ -13,7 +13,7 @@ Sketch folder: [`HapticDC/`](HapticDC/) — `HapticDC.ino`, `XboxBle.h`, `webpag
 
 | Old | New |
 |---|---|
-| Bluepad32 + BT *or* WiFi, 60 s search → reboot into WiFi | Own Xbox BLE driver (`XboxBle.h`, NimBLE) — **no Bluepad32**, so the stock Espressif core and custom partitions work; BLE **and** WiFi AP run together, no reboot dance |
+| Bluepad32 + BT *or* WiFi, 60 s search → reboot into WiFi | Own Xbox BLE driver (`XboxBle.h`, NimBLE) — **no Bluepad32**, so the stock Espressif core and custom partitions work. Same exclusive modes as before (see below) |
 | Blocking `WebServer`, one HTTP request per slider tick, 2 s status polling | Async server + **WebSocket**: 40 ms control frames, telemetry pushed 5×/s, RTT badge on the page |
 | Everything in `loop()`; SPIFFS writes could stall motors | FreeRTOS tasks: control (core 1), PZEM / logger / telemetry (core 0) |
 | SPIFFS only | **microSD** (auto-detected, hot-insert) → falls back to 9.9 MB internal LittleFS |
@@ -21,9 +21,24 @@ Sketch folder: [`HapticDC/`](HapticDC/) — `HapticDC.ino`, `XboxBle.h`, `webpag
 | RTC read per CSV row | RTC → system clock once (phase-locked), rows use `gettimeofday()` (real ms), hourly resync |
 | PZEM polled at 2 Hz | 10 Hz |
 
-Both input paths share one arbiter: if the Xbox pad is deflected/pressed it owns the motors, otherwise
-fresh web input (< 300 ms old) is used, otherwise stop. The web page shows a banner when the pad has control.
-Max-power caps (per motor) still apply to both paths at one choke point.
+## Modes (one radio job at a time)
+
+```
+Power on ─► BLUETOOTH MODE: scan for the Xbox pad up to 60 s  (no WiFi, no web server)
+              │ pad found → stay here; the pad auto-reconnects if the link drops
+              │ no pad in 60 s → restart
+              ▼
+            WIFI MODE: access point + web UI                  (Bluetooth completely off)
+              │ web "Reboot" button or power cycle
+              ▼
+            plain restart → Bluetooth search again
+```
+
+The mode flag is cleared as soon as it is read, so *any* reboot starts with the Bluetooth search.
+PZEM, RTC, SD/flash logging and the motor power caps work in both modes. NeoPixel: blue blink = searching,
+green = pad connected, cyan = WiFi mode, red = recording, amber = paused.
+Failsafes: web input older than 300 ms → motors 0; pad link loss (2 s BLE timeout) → motors 0.
+Max-power caps apply to both control paths at one choke point.
 
 ## Pin map (all digital use — unaffected by WiFi/BT)
 
@@ -77,9 +92,10 @@ Boards Manager package yet), so this builds on the normal Espressif core:
 
 ## Using it
 
-* WiFi AP `XboxHapticLogger` / `haptic1234` → <http://192.168.4.1/>
+* Power on with the pad switched on (or in pairing mode). If no pad is found in 60 s the board restarts into WiFi mode:
+  AP `XboxHapticLogger` / `haptic1234` → <http://192.168.4.1/> (type the `http://`).
 * Pair the Xbox pad once (see above); pairing is remembered.
-* Header badges: **live / reconnecting**, round-trip **ms** (should sit well under 60 ms), **controller** state.
+* Header badges (WiFi mode): **live / reconnecting** and the round-trip **ms** (should sit well under 60 ms).
 * First use: press **Sync time** (DS3231 stores browser wall-clock time).
 * Recording: Start/Pause/Stop on the page, or pad **A / B / LB**. Files are `YYYYMMDD-HHMMSS.csv`
   on the SD card if detected, else internal flash. The files table tags each file `SD` / `FLASH`.
@@ -90,6 +106,5 @@ Boards Manager package yet), so this builds on the normal Espressif core:
 * **PZEM-017 shunt:** factory default range is 100 A, which matches your shunt — nothing to program.
   Haptic A/W maxima are validated against 100 A / 30 kW.
 * **MDDS30** still needs a valid stop pulse at its power-up: power the ESP32 first, or reset the driver after boot (DIP: RC + independent mode).
-* **Pad + WiFi coexistence** shares one 2.4 GHz radio. If pad/rumble latency feels worse with a phone connected, try another `AP_CHANNEL`; BLE and WiFi coexist on the S3 but this is the first thing to measure.
 * **SD removal** is detected on the next access (idle probe every 2 s, or a failed write, which ends the recording with an error and the pad's error rumble).
 * Downloads are streamed from the async task; the control loop is unaffected, but a very large download can delay other web traffic.

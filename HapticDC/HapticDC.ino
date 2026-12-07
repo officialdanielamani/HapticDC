@@ -4,9 +4,20 @@
  * =========================================================================
  * Rewrite of XboxHapticLogger (ESP32 WROOM). What changed and why:
  *
- *  - WiFi (softAP + web UI) and Bluetooth LE (Xbox controller) now run AT THE
- *    SAME TIME. The old boot state machine / 60 s fallback / reboot-to-switch
- *    dance is gone. Both inputs feed one arbiter (see controlStep()).
+ *  - BOOT MODES — the radio does ONE job at a time (as in the WROOM version):
+ *
+ *        Power on ──► BLUETOOTH MODE: scan for the Xbox pad (up to 60 s)
+ *                        │ found → stay in Bluetooth mode (no WiFi, no web server;
+ *                        │         the pad auto-reconnects if the link drops)
+ *                        │ not found in 60 s → set NVS flag, restart
+ *                        ▼
+ *                     WIFI MODE: softAP + web UI (no Bluetooth at all)
+ *                        │ web "Reboot" button / power cycle
+ *                        ▼
+ *                     plain restart → Bluetooth search again
+ *
+ *    The flag is cleared as soon as it is read, so ANY reboot starts with the
+ *    Bluetooth search. PZEM, RTC, SD/flash logging and motor caps work in both.
  *  - Web UI is driven over a WebSocket (/ws). The old UI opened a new HTTP
  *    request per slider tick on a single-threaded blocking WebServer that was
  *    also busy with SPIFFS + PZEM — that was the "bit of delay". Now motor
@@ -51,13 +62,12 @@
  *
  * CONTROLS
  * ----------------------------------------------------------------------
- *   Xbox (BLE):  right stick (dominant axis) → M2 / M3,  Y = M1 fwd, X = M1 rev,
+ *   Bluetooth mode: right stick (dominant axis) → M2 / M3,  Y = M1 fwd, X = M1 rev,
  *                A = start rec, B = stop rec, LB = pause/resume rec.
- *   Web UI:      X/Y buttons (M1), two sliders (M2, M3), spring back to 0.
- *   Arbitration: if the controller is deflected/pressed it OWNS the motors;
- *                otherwise fresh web input is used. Neither → stop.
+ *   WiFi mode:   X/Y buttons (M1), two sliders (M2, M3), spring back to 0;
+ *                Start/Pause/Stop buttons for recording.
  *   Failsafes:   web input older than 300 ms (tab closed, WiFi drop, phone
- *                locked) → 0.  Controller silent > 5 s → 0.  Boot → 0.
+ *                locked) → 0.  Pad link loss (2 s BLE timeout) → 0.  Boot → 0.
  *   Max motor power caps (per motor) apply to BOTH paths at one choke point.
  *
  * LIBRARIES / BOARD (see README.md for the full walkthrough)
@@ -134,6 +144,7 @@ const int STICK_DEADZONE = 60;               // of ±512
 // ---- Timing ----------------------------------------------------------------
 const uint32_t WEB_MOTOR_TIMEOUT_MS   = 300; // page sends every 40 ms while held
 const uint32_t RUMBLE_UPDATE_MS       = 100;
+const uint32_t BT_SEARCH_TIMEOUT_MS   = 60000;   // no pad within this → WiFi mode
 const uint32_t TELEMETRY_MS           = 200;
 
 // ---- Recording -------------------------------------------------------------
@@ -219,6 +230,12 @@ static volatile bool     recReplyOk = false;
 static uint32_t          recNextId = 1;
 
 uint32_t rebootAtMs = 0;
+
+// Operating mode (decided once at boot, see header)
+enum { MODE_BLUETOOTH = 0, MODE_WIFI = 1 };
+static int      operatingMode = MODE_BLUETOOTH;
+static bool     everConnected = false;           // once true, never falls back to WiFi
+static uint32_t btSearchStart = 0;
 
 #include "webpage.h"
 
@@ -738,6 +755,7 @@ static bool readGamepad(Cmd& c) {
     if (!p.connected) { fbPattern = FB_NONE; lastA = lastB = lastL = false; }
   }
   if (!p.connected) return false;
+  everConnected = true;
 
   c.m1 = (p.y && !p.x) ? 1 : (p.x && !p.y) ? -1 : 0;
 
@@ -758,7 +776,8 @@ static bool readGamepad(Cmd& c) {
 static void controlStep() {
   uint32_t now = millis();
 
-  Cmd pad; readGamepad(pad);
+  Cmd pad = {0, 0, 0};
+  if (operatingMode == MODE_BLUETOOTH) readGamepad(pad);   // BLE is off in WiFi mode
   bool padActive = pad.m1 || pad.m2 || pad.m3;
 
   Cmd web; uint32_t stamp;
@@ -790,8 +809,8 @@ static void controlStep() {
   feedbackTask();
 }
 
-// NeoPixel: blue blink = no pad · green = pad connected · red = recording ·
-// amber = paused. Low brightness on purpose.
+// NeoPixel: blue blink = searching for pad · green = pad connected · cyan = WiFi
+// mode · red = recording · amber = paused. Low brightness on purpose.
 static void statusLedTask() {
   static uint32_t last = 0; static bool ph = false;
   uint32_t now = millis();
@@ -800,9 +819,30 @@ static void statusLedTask() {
   uint8_t r = 0, g = 0, b = 0;
   if (recState == 1) { r = ph ? 24 : 6; }
   else if (recState == 2) { r = 16; g = 8; }
+  else if (operatingMode == MODE_WIFI) { g = 8; b = 8; }
   else if (ctlConnected)  { g = 10; }
   else                    { b = ph ? 12 : 1; }
   neopixelWrite(STATUS_LED_PIN, r, g, b);
+}
+
+// ==========================================================================
+// 13b. BOOT MODE FLAG (NVS) — "first boot = Bluetooth search" rule
+// ==========================================================================
+int readBootMode() {
+  prefs.begin("boot", false);
+  int m = prefs.getUChar("mode", MODE_BLUETOOTH);
+  prefs.putUChar("mode", MODE_BLUETOOTH);          // always clear: next reboot searches BT again
+  prefs.end();
+  return m;
+}
+void requestWifiModeAndRestart() {
+  prefs.begin("boot", false);
+  prefs.putUChar("mode", MODE_WIFI);
+  prefs.end();
+  Serial.println("MODE: no controller within 60 s → restarting into WiFi mode");
+  stopAllMotors();
+  delay(100);
+  ESP.restart();
 }
 
 // ==========================================================================
@@ -1055,21 +1095,28 @@ void setup() {
   loadConfig();
   initRTC();
 
-  xbox.begin(0, 3);                                // BLE task on core 0 (see XboxBle.h)
-  startWeb();
-
   xTaskCreatePinnedToCore(pzemTaskFn,      "pzem",   4096, nullptr, PZEM_PRIO,   nullptr, 0);
   xTaskCreatePinnedToCore(loggerTaskFn,    "logger", 8192, nullptr, LOGGER_PRIO, nullptr, 0);
-  xTaskCreatePinnedToCore(telemetryTaskFn, "telem",  4096, nullptr, TELEM_PRIO,  nullptr, 0);
-  Serial.println("Ready. Pair the Xbox pad (hold sync) or open the web UI.");
+
+  operatingMode = readBootMode();                  // flag auto-clears: every reboot → BT search
+  if (operatingMode == MODE_WIFI) {
+    Serial.println("MODE: WIFI — access point + web UI (Bluetooth off). Reboot to search for the pad again.");
+    startWeb();
+    xTaskCreatePinnedToCore(telemetryTaskFn, "telem", 4096, nullptr, TELEM_PRIO, nullptr, 0);
+  } else {
+    Serial.println("MODE: BLUETOOTH — searching for the Xbox pad (60 s). Hold sync to pair. No WiFi in this mode.");
+    xbox.begin(0, 3);                              // BLE task on core 0 (see XboxBle.h)
+    btSearchStart = millis();
+  }
 }
 
 void loop() {
   controlStep();
   statusLedTask();
 
-  static uint32_t lastDuty = 0;                    // BLE backs off while a WiFi client is connected
-  if (millis() - lastDuty >= 1000) { lastDuty = millis(); xbox.setLowDuty(WiFi.softAPgetStationNum() > 0); }
+  // 60 s search window — only before the first ever connection
+  if (operatingMode == MODE_BLUETOOTH && !everConnected && millis() - btSearchStart >= BT_SEARCH_TIMEOUT_MS)
+    requestWifiModeAndRestart();                   // never returns
 
   if (rebootAtMs && millis() >= rebootAtMs) {
     stopAllMotors();
