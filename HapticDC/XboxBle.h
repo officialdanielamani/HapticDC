@@ -64,6 +64,10 @@ class XboxBle : public NimBLEClientCallbacks {
   }
   bool connected() { return pad_.connected; }
 
+  // Tell the driver a WiFi client is on the AP: BLE then scans in short, low-duty
+  // bursts so the shared 2.4 GHz radio leaves enough airtime for the web UI.
+  void setLowDuty(bool v) { lowDuty_ = v; }
+
   // Intensities 0..255 (like Bluepad32's playDualRumble). ms: pulse length.
   void rumble(uint8_t strong, uint8_t weak, uint16_t ms) {
     portENTER_CRITICAL(&mux_);
@@ -85,6 +89,7 @@ class XboxBle : public NimBLEClientCallbacks {
   NimBLERemoteCharacteristic* out_ = nullptr;
   uint8_t  rStrong_ = 0, rWeak_ = 0; uint16_t rMs_ = 0;
   volatile uint32_t rSeq_ = 0; uint32_t rSent_ = 0;
+  volatile bool lowDuty_ = false;
 
   static void thunk(void* p) { static_cast<XboxBle*>(p)->run(); }
 
@@ -134,8 +139,9 @@ class XboxBle : public NimBLEClientCallbacks {
     static uint32_t scans = 0;
     NimBLEScan* scan = NimBLEDevice::getScan();
     scan->setActiveScan(true);                                  // need the scan response (name)
-    scan->setInterval(100); scan->setWindow(60);                // 60 % duty: leaves airtime for the WiFi AP
-    NimBLEScanResults res = scan->getResults(2500, false);      // blocking, this task only
+    bool low = lowDuty_;
+    scan->setInterval(low ? 160 : 100); scan->setWindow(low ? 30 : 60);   // ~19 % / 60 % duty
+    NimBLEScanResults res = scan->getResults(low ? 1000 : 2500, false);   // blocking, this task only
     scans++;
     bool verbose = (scans <= 3 || scans % 10 == 0);             // don't spam the log forever
     if (verbose) Serial.printf("XBOX: scan #%u — %d BLE device(s) in range\n", (unsigned)scans, res.getCount());
@@ -156,7 +162,7 @@ class XboxBle : public NimBLEClientCallbacks {
 
     client_ = NimBLEDevice::createClient();
     client_->setClientCallbacks(this, false);
-    client_->setConnectionParams(12, 12, 0, 200);               // 15 ms interval, 2 s supervision timeout
+    client_->setConnectionParams(12, 24, 0, 200);               // 15-30 ms interval, 2 s supervision timeout
     client_->setConnectTimeout(5000);
     if (!client_->connect(target)) { Serial.println("XBOX: connect failed (pad not connectable — is it in pairing mode / already connected elsewhere?)"); cleanup(); return false; }
     Serial.println("XBOX: link up — securing (pairing/bonding)…");
@@ -197,7 +203,7 @@ class XboxBle : public NimBLEClientCallbacks {
     for (;;) {
       if (!client_ || !client_->isConnected()) {
         cleanup();
-        if (!connectOnce()) { vTaskDelay(pdMS_TO_TICKS(150)); continue; }
+        if (!connectOnce()) { vTaskDelay(pdMS_TO_TICKS(lowDuty_ ? 2500 : 150)); continue; }   // rest the radio for WiFi
         sendRumble(0x60, 0x40, 250);                            // hello pulse
         rSent_ = rSeq_;
       }

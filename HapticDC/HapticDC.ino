@@ -1003,9 +1003,14 @@ static void startWeb() {
   WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL, 0, AP_MAX_CONN);
   Serial.printf("WiFi: AP \"%s\" pass \"%s\" → http://%s/\n", AP_SSID, AP_PASS, WiFi.softAPIP().toString().c_str());
 
+  WiFi.onEvent([](arduino_event_id_t ev, arduino_event_info_t) {
+    if (ev == ARDUINO_EVENT_WIFI_AP_STACONNECTED)         Serial.println("WIFI: client joined the AP");
+    else if (ev == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED) Serial.println("WIFI: client left the AP");
+  });
   ws.onEvent(onWsEvent);
   server.addHandler(&ws);
   server.on("/", HTTP_GET, [](AsyncWebServerRequest* r) {
+    Serial.printf("WEB: GET / from %s\n", r->client()->remoteIP().toString().c_str());
     AsyncWebServerResponse* res = r->beginResponse(200, "text/html", PAGE_HTML);   // PROGMEM is memory-mapped on S3
     res->addHeader("Cache-Control", "no-cache");
     r->send(res);
@@ -1022,7 +1027,7 @@ static void startWeb() {
   server.on("/download",    HTTP_GET, handleDownload);
   server.on("/delete",      HTTP_GET, handleDelete);
   server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest* r) { r->send(204); });
-  server.onNotFound([](AsyncWebServerRequest* r) { r->send(404, "text/plain", "Not found"); });
+  server.onNotFound([](AsyncWebServerRequest* r) { Serial.printf("WEB: 404 %s\n", r->url().c_str()); r->send(404, "text/plain", "Not found"); });
   server.begin();
   Serial.println("WEB: server started.");
 }
@@ -1062,6 +1067,9 @@ void setup() {
 void loop() {
   controlStep();
   statusLedTask();
+
+  static uint32_t lastDuty = 0;                    // BLE backs off while a WiFi client is connected
+  if (millis() - lastDuty >= 1000) { lastDuty = millis(); xbox.setLowDuty(WiFi.softAPgetStationNum() > 0); }
 
   if (rebootAtMs && millis() >= rebootAtMs) {
     stopAllMotors();
