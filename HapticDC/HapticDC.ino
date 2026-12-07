@@ -14,7 +14,8 @@
  *    async TCP task, applied by the control task within ≤5 ms.
  *    Sensor data is PUSHED to the page at 5 Hz instead of polled every 2 s.
  *  - FreeRTOS tasks (see section 10):
- *        loop()        core 1, prio 4  Bluepad32 + arbiter + motors + rumble
+ *        loop()        core 1, prio 4  arbiter + motors + rumble request
+ *        xboxTask      core 0, prio 3  BLE scan/connect/notify/rumble (XboxBle.h)
  *        pzemTask      core 0, prio 3  Modbus RTU poll, blocking, 10 Hz
  *        loggerTask    core 0, prio 2  SD / flash storage + CSV recording
  *        telemetryTask core 0, prio 2  5 Hz WebSocket push
@@ -60,7 +61,8 @@
  *   Max motor power caps (per motor) apply to BOTH paths at one choke point.
  *
  * LIBRARIES / BOARD (see README.md for the full walkthrough)
- *   Board package  "ESP32 + Bluepad32" (Ricardo Quesada), an ESP32-S3 board
+ *   Board package  Espressif "esp32" core 3.x, board "ESP32S3 Dev Module"
+ *   Library        NimBLE-Arduino >= 2.0 (h2zero)   — Xbox pad is driven directly, no Bluepad32
  *   Library        RTClib (Adafruit)
  *   Library        ESP Async WebServer + Async TCP  (mathieucarbou or ESP32Async fork)
  *   Arduino IDE    Flash 16MB, PSRAM "OPI PSRAM", Partition "Custom"
@@ -79,7 +81,7 @@
 #include <Preferences.h>
 #include <Wire.h>
 #include <RTClib.h>
-#include <Bluepad32.h>
+#include "XboxBle.h"
 #include <sys/time.h>
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -131,7 +133,6 @@ const int STICK_DEADZONE = 60;               // of ±512
 
 // ---- Timing ----------------------------------------------------------------
 const uint32_t WEB_MOTOR_TIMEOUT_MS   = 300; // page sends every 40 ms while held
-const uint32_t GAMEPAD_DATA_TIMEOUT_MS = 5000;
 const uint32_t RUMBLE_UPDATE_MS       = 100;
 const uint32_t TELEMETRY_MS           = 200;
 
@@ -183,9 +184,8 @@ MotorCapCfg motorCap  = { 98.0f, 95.0f, 95.0f };
 // Live PZEM snapshot
 static Pz pz = {0, 0, 0, 0, false, false, 0};
 
-// Controller (touched ONLY from loop())
-ControllerPtr myController = nullptr;
-uint32_t lastGamepadDataMs = 0;
+// Controller
+XboxBle xbox;                                    // BLE driver (own task)
 
 // Web command (written by async task, read by loop())
 static Cmd      webCmd = {0, 0, 0};
@@ -680,79 +680,70 @@ bool recRequest(RecAction a, bool wait, bool fromPad = false) {
 // ==========================================================================
 void startFeedback(FbPattern p) { fbPattern = p; fbStartMs = millis(); fbLastStep = 0; fbStep = 0; }
 
+void padRumble(uint8_t strong, uint8_t weak, uint16_t ms) { xbox.rumble(strong, weak, ms); }
+
 void feedbackTask() {
-  if (fbPattern == FB_NONE || !myController) return;
+  if (fbPattern == FB_NONE || !ctlConnected) return;
   uint32_t now = millis(), el = now - fbStartMs;
   switch (fbPattern) {
-    case FB_REC_START_OK:
-      if (fbStep == 0) { myController->setPlayerLEDs(0x0F); myController->playDualRumble(0, 150, 0x90, 0x90); fbStep = 1; fbLastStep = now; }
-      else if (fbStep == 1 && now - fbLastStep >= 250) { myController->playDualRumble(0, 150, 0x90, 0x90); fbStep = 2; }
+    case FB_REC_START_OK:                    // two medium pulses
+      if (fbStep == 0) { padRumble(0x90, 0x90, 150); fbStep = 1; fbLastStep = now; }
+      else if (fbStep == 1 && now - fbLastStep >= 250) { padRumble(0x90, 0x90, 150); fbStep = 2; }
       if (el >= 600) fbPattern = FB_NONE;
       break;
-    case FB_REC_STOP_OK:
+    case FB_REC_STOP_OK:                     // three light pulses
       if (now - fbLastStep >= 220 && fbStep < 6) {
         fbLastStep = now;
-        if (fbStep % 2 == 0) myController->playDualRumble(0, 120, 0x50, 0x50);
-        myController->setPlayerLEDs((fbStep % 2) ? 0x0F : 0x00);
+        if (fbStep % 2 == 0) padRumble(0x50, 0x50, 120);
         fbStep++;
       }
-      if (el >= 1400) { myController->setPlayerLEDs(0x0F); fbPattern = FB_NONE; }
+      if (el >= 1400) fbPattern = FB_NONE;
       break;
-    case FB_REC_START_ERR:
+    case FB_REC_START_ERR:                   // 5 s of strong pulsing
     case FB_REC_STOP_ERR:
       if (now - fbLastStep >= 250) {
         fbLastStep = now;
-        if (fbStep % 2 == 0) myController->playDualRumble(0, 200, 0xFF, 0xFF);
-        myController->setPlayerLEDs((fbStep % 2) ? 0x0F : 0x00);
+        if (fbStep % 2 == 0) padRumble(0xFF, 0xFF, 200);
         fbStep++;
       }
-      if (el >= 5000) { myController->setPlayerLEDs(0x0F); fbPattern = FB_NONE; }
+      if (el >= 5000) fbPattern = FB_NONE;
       break;
     default: fbPattern = FB_NONE;
   }
 }
 
 // ==========================================================================
-// 13. CONTROL TASK — runs in loop() (Bluepad32 must be driven from one task)
+// 13. CONTROL TASK — runs in loop()
 // ==========================================================================
-void onConnectedController(ControllerPtr ctl) {
-  if (myController) { ctl->disconnect(); return; }          // single-pad firmware
-  myController = ctl; ctlConnected = true; lastGamepadDataMs = millis();
-  ctl->setPlayerLEDs(0x0F);
-  ctl->playDualRumble(0, 200, 0x40, 0x00);
-  ctl->playDualRumble(250, 200, 0x80, 0x40);
-  Serial.println("BT: controller connected.");
-}
-void onDisconnectedController(ControllerPtr ctl) {
-  if (myController == ctl) { myController = nullptr; ctlConnected = false; fbPattern = FB_NONE; }
-  Serial.println("BT: controller disconnected — motors follow web input / stop.");
-  // Recording keeps running through a dropout.
-}
-
-// Gamepad → Cmd. Returns true if the pad is fresh enough to trust.
+// Gamepad → Cmd. Returns true while the pad is connected. Link loss is caught
+// by the BLE supervision timeout (2 s) → pad state zeroed → returns false.
+// (No data-age timeout: the Xbox pad only notifies on change, so a steadily
+// held button would look "silent".)
 static bool readGamepad(Cmd& c) {
-  static bool lastA = false, lastB = false, lastL = false;
+  static bool lastA = false, lastB = false, lastL = false, wasConn = false;
   c = {0, 0, 0};
-  if (!myController || !myController->isConnected() || !myController->isGamepad()) return false;
-  uint32_t now = millis();
-  if (myController->hasData()) lastGamepadDataMs = now;
-  if (now - lastGamepadDataMs > GAMEPAD_DATA_TIMEOUT_MS) return false;   // out-of-range failsafe
+  XboxPad p = xbox.read();
+  ctlConnected = p.connected;
+  if (p.connected != wasConn) {
+    wasConn = p.connected;
+    Serial.println(p.connected ? "BT: controller connected." : "BT: controller disconnected — motors follow web input / stop.");
+    if (!p.connected) { fbPattern = FB_NONE; lastA = lastB = lastL = false; }
+  }
+  if (!p.connected) return false;
 
-  bool y = myController->y(), x = myController->x();
-  c.m1 = (y && !x) ? 1 : (x && !y) ? -1 : 0;
+  c.m1 = (p.y && !p.x) ? 1 : (p.x && !p.y) ? -1 : 0;
 
   // Right stick: dominant axis wins, so a diagonal never drives both M2 and M3.
-  int rx = myController->axisRX(), ry = myController->axisRY();   // ±512, up = negative
+  int rx = p.rx, ry = p.ry;                          // ±512, up = negative
   if (abs(rx) < STICK_DEADZONE) rx = 0;
   if (abs(ry) < STICK_DEADZONE) ry = 0;
   if (abs(ry) >= abs(rx)) c.m2 = constrain(-ry * 100 / 512, -100, 100);
   else                    c.m3 = constrain( rx * 100 / 512, -100, 100);
 
-  bool a = myController->a(), b = myController->b(), l = myController->l1();
-  if (a && !lastA) recRequest(REC_START, false, true);
-  if (b && !lastB) recRequest(REC_STOP, false, true);
-  if (l && !lastL) recRequest(REC_TOGGLE_PAUSE, false, true);
-  lastA = a; lastB = b; lastL = l;
+  if (p.a && !lastA) recRequest(REC_START, false, true);
+  if (p.b && !lastB) recRequest(REC_STOP, false, true);
+  if (p.lb && !lastL) recRequest(REC_TOGGLE_PAUSE, false, true);
+  lastA = p.a; lastB = p.b; lastL = p.lb;
   return true;
 }
 
@@ -780,14 +771,14 @@ static void controlStep() {
   if (now - lastRumble >= RUMBLE_UPDATE_MS) {
     lastRumble = now;
     rumblePct = hapticPct(pzGet(), getHaptic());
-    if (myController && myController->isConnected() && fbPattern == FB_NONE) {
+    if (ctlConnected && fbPattern == FB_NONE) {
       uint8_t m = pctToMotor(rumblePct);
-      if (m > 0) myController->playDualRumble(0, RUMBLE_UPDATE_MS + 20, m, m);
+      if (m > 0) padRumble(m, m, RUMBLE_UPDATE_MS + 20);
     }
   }
 
   uint8_t fb = pendingFb;                                    // set by logger task
-  if (fb != FB_NONE) { pendingFb = FB_NONE; if (myController) startFeedback((FbPattern)fb); }
+  if (fb != FB_NONE) { pendingFb = FB_NONE; if (ctlConnected) startFeedback((FbPattern)fb); }
   feedbackTask();
 }
 
@@ -1050,19 +1041,16 @@ void setup() {
   loadConfig();
   initRTC();
 
-  BP32.setup(&onConnectedController, &onDisconnectedController);
-  BP32.enableVirtualDevice(false);
-  // BP32.forgetBluetoothKeys();   // uncomment once to force fresh pairing
+  xbox.begin(0, 3);                                // BLE task on core 0 (see XboxBle.h)
   startWeb();
 
   xTaskCreatePinnedToCore(pzemTaskFn,      "pzem",   4096, nullptr, PZEM_PRIO,   nullptr, 0);
   xTaskCreatePinnedToCore(loggerTaskFn,    "logger", 8192, nullptr, LOGGER_PRIO, nullptr, 0);
   xTaskCreatePinnedToCore(telemetryTaskFn, "telem",  4096, nullptr, TELEM_PRIO,  nullptr, 0);
-  Serial.println("Ready. Hold the Xbox pairing button, or open the web UI.");
+  Serial.println("Ready. Pair the Xbox pad (hold sync) or open the web UI.");
 }
 
 void loop() {
-  BP32.update();
   controlStep();
   statusLedTask();
 

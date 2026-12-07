@@ -2,17 +2,18 @@
 
 Xbox-controller haptic motor control + PZEM-017 data logger, rewritten for the
 **ESP32-S3 N16R8** (GOOUUU ESP32-S3-CAM board, camera unused).
-Sketch folder: [`HapticDC/`](HapticDC/) — `HapticDC.ino`, `webpage.h`, `partitions.csv`.
+Sketch folder: [`HapticDC/`](HapticDC/) — `HapticDC.ino`, `XboxBle.h`, `webpage.h`, `partitions.csv`.
 
-> **Status:** written against the ESP32 Arduino core 3.x / Bluepad32 / ESPAsyncWebServer APIs and
-> syntax-checked, but **not yet compiled or run on hardware**. Expect to fix small API mismatches
+> **Status:** written against the ESP32 Arduino core 3.x / NimBLE-Arduino 2.x / ESPAsyncWebServer APIs and
+> syntax-checked, but **not yet compiled or run on hardware**. The Xbox BLE byte layouts in `XboxBle.h` are
+> from the public Xbox-over-BLE HID format and are **unverified on your pad** (see "Xbox controller" below). Expect to fix small API mismatches
 > on first build; test with motors disconnected first.
 
 ## What changed vs. the WROOM version
 
 | Old | New |
 |---|---|
-| BT *or* WiFi, 60 s search → reboot into WiFi | BLE controller **and** WiFi AP run together; no reboot dance |
+| Bluepad32 + BT *or* WiFi, 60 s search → reboot into WiFi | Own Xbox BLE driver (`XboxBle.h`, NimBLE) — **no Bluepad32**, so the stock Espressif core and custom partitions work; BLE **and** WiFi AP run together, no reboot dance |
 | Blocking `WebServer`, one HTTP request per slider tick, 2 s status polling | Async server + **WebSocket**: 40 ms control frames, telemetry pushed 5×/s, RTT badge on the page |
 | Everything in `loop()`; SPIFFS writes could stall motors | FreeRTOS tasks: control (core 1), PZEM / logger / telemetry (core 0) |
 | SPIFFS only | **microSD** (auto-detected, hot-insert) → falls back to 9.9 MB internal LittleFS |
@@ -43,21 +44,40 @@ Spare: 8–14, 16–18. ADC2 (GPIO 11–20) is irrelevant — `analogRead()` is 
 
 ## Arduino IDE setup
 
-1. Boards Manager URL (Bluepad32 package):
-   `https://raw.githubusercontent.com/ricardoquesada/esp32-arduino-lib-builder/master/bluepad32_files/package_esp32_bluepad32_index.json`
-   → install **ESP32 + Bluepad32** (needs a version with ESP32-S3 + core 3.x; S3 supports BLE pads only — Xbox Series pads with firmware v5+ are BLE).
-2. Libraries: **RTClib** (Adafruit), **ESP Async WebServer** + **Async TCP** (mathieucarbou or ESP32Async forks).
-3. Board: an *ESP32-S3 Dev Module* from the Bluepad32 section, then:
-   - Flash Size **16MB**, Flash Mode QIO 80 MHz
+Bluepad32 is **not used any more** (its 4.1.0 board package hides custom partitions, and v5 beta has no Arduino
+Boards Manager package yet), so this builds on the normal Espressif core:
+
+1. Boards Manager → **esp32 by Espressif Systems**, version **3.x**.
+2. Libraries: **NimBLE-Arduino ≥ 2.0** (h2zero), **RTClib** (Adafruit), **ESP Async WebServer** + **Async TCP**
+   (mathieucarbou or ESP32Async forks).
+3. Board **ESP32S3 Dev Module**, then:
+   - Flash Size **16MB (128Mb)**, Flash Mode QIO 80 MHz
    - PSRAM **OPI PSRAM** (N16R8 = octal)
-   - Partition Scheme **Custom** (uses `partitions.csv` from the sketch folder)
+   - Partition Scheme **Custom** — appears when `partitions.csv` is in the sketch folder
+     (otherwise pick *16M Flash (3MB APP/9.9MB FATFS)*; the sketch then uses whatever data partition exists,
+     LittleFS mounts the first `spiffs`/`ffat`-type partition — check the serial log says `LittleFS mounted`)
    - USB CDC On Boot **Disabled** (serial goes through the CH343 / UART0)
 4. Upload, open the serial monitor at 115200.
+
+## Xbox controller (direct BLE, model 1914)
+
+* **First pairing:** hold the sync button on the top edge until the Xbox logo flashes fast. The serial log shows
+  `XBOX: found … connecting` then `XBOX: connected — 1 input subscription(s), rumble ready`. The bond is stored in
+  NVS; afterwards just switch the pad on (it reconnects within a few seconds). Set `XBOX_FORGET_BONDS_ON_BOOT 1`
+  in `XboxBle.h` for one boot to wipe the bond.
+* **Needs controller firmware v5+** (BLE). Older firmware is classic Bluetooth, which the S3 cannot do at all.
+* **Verify on first run:** set `XBOX_DEBUG 1` in `XboxBle.h`; every raw input report is dumped as hex. Check that
+  A/B/X/Y/LB, the right stick and rumble behave. If something is off, only `parseReport()` (offsets) and
+  `sendRumble()` (rumble payload) need changing — nothing else in the sketch depends on the byte layout.
+* **Failsafe:** link loss is caught by a 2 s BLE supervision timeout. There is deliberately no "no data for 5 s"
+  timer any more, because the pad only notifies on change and a steadily held button would look silent.
+* The pad's LED can't be controlled over BLE, so recording feedback is rumble-only
+  (start = 2 pulses, stop = 3 light pulses, error = 5 s strong pulsing).
 
 ## Using it
 
 * WiFi AP `XboxHapticLogger` / `haptic1234` → <http://192.168.4.1/>
-* Hold the Xbox pairing button; pairing is remembered.
+* Pair the Xbox pad once (see above); pairing is remembered.
 * Header badges: **live / reconnecting**, round-trip **ms** (should sit well under 60 ms), **controller** state.
 * First use: press **Sync time** (DS3231 stores browser wall-clock time).
 * Recording: Start/Pause/Stop on the page, or pad **A / B / LB**. Files are `YYYYMMDD-HHMMSS.csv`
@@ -69,6 +89,6 @@ Spare: 8–14, 16–18. ADC2 (GPIO 11–20) is irrelevant — `analogRead()` is 
 * **PZEM-017 shunt:** factory default range is 100 A, which matches your shunt — nothing to program.
   Haptic A/W maxima are validated against 100 A / 30 kW.
 * **MDDS30** still needs a valid stop pulse at its power-up: power the ESP32 first, or reset the driver after boot (DIP: RC + independent mode).
-* **Pad + WiFi coexistence** shares one 2.4 GHz radio. If rumble/pad latency feels worse with a phone connected, set `AP_CHANNEL` and keep the phone close; BLE and WiFi coexist fine on the S3 but this is the first thing to measure.
+* **Pad + WiFi coexistence** shares one 2.4 GHz radio. If pad/rumble latency feels worse with a phone connected, try another `AP_CHANNEL`; BLE and WiFi coexist on the S3 but this is the first thing to measure.
 * **SD removal** is detected on the next access (idle probe every 2 s, or a failed write, which ends the recording with an error and the pad's error rumble).
 * Downloads are streamed from the async task; the control loop is unaffected, but a very large download can delay other web traffic.
