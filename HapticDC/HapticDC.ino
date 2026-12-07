@@ -47,7 +47,7 @@
  *   DS3231 RTC (I2C)    SDA=GPIO1  SCL=GPIO2   (the board's QWIIC header)
  *   PZEM-017 RS485      UART1  RX=GPIO5 ◄── converter TXD
  *                              TX=GPIO4 ──► converter RXD   (9600 8N2)
- *   MDDS30 (Motor 1)    GPIO21 → RC1 (or RC2, match your terminal block)
+ *   MDDS30 (Motor 1)    GPIO21 → AN1 (PWM, locked anti-phase; left terminal block)
  *   MDDRC10 (Motor 2)   GPIO47 → RC1
  *   MDDRC10 (Motor 3)   GPIO14 → RC2
  *   microSD (on board)  CLK=39 CMD=38 D0=40, SD_MMC 1-bit — fixed by the PCB
@@ -380,15 +380,23 @@ int applyMotorCap(int us, float capPct) {
 // powers up — call this first thing in setup(). If its ERR LED blinks: set the
 // DIP switches to RC + INDEPENDENT mode (see the old sketch notes), reset it,
 // and power the ESP32 before the driver.
+// M1 (MDDS30) uses PWM mode, locked anti-phase: 50% duty = stop, 0% = full
+// reverse, 100% = full forward (20 kHz). DIP 10110011. M2/M3 stay RC pulses.
+const int M1_PWM_HZ = 20000, M1_PWM_BITS = 10;
+static void m1WritePwm(int us) {             // us in the same 1000..2000 units as the other motors
+  us = constrain(us, RC_MIN_US, RC_MAX_US);
+  ledcWrite(MOTOR_PIN[0], (uint32_t)((uint64_t)(us - RC_MIN_US) * ((1UL << M1_PWM_BITS) - 1) / (RC_MAX_US - RC_MIN_US)));
+}
 void motorsInit() {
-  for (int i = 0; i < 3; i++) { ledcAttach(MOTOR_PIN[i], RC_FREQ_HZ, RC_RES_BITS); rcWriteUs(MOTOR_PIN[i], RC_STOP_US); }
+  ledcAttach(MOTOR_PIN[0], M1_PWM_HZ, M1_PWM_BITS); m1WritePwm(RC_STOP_US);
+  for (int i = 1; i < 3; i++) { ledcAttach(MOTOR_PIN[i], RC_FREQ_HZ, RC_RES_BITS); rcWriteUs(MOTOR_PIN[i], RC_STOP_US); }
 }
 
 static void writeMotor(int i, int us) {
   if (us == pulseUs[i]) return;
   pulseUs[i] = us;
-  rcWriteUs(MOTOR_PIN[i], us);
-  Serial.printf("MOTOR M%d (GPIO%d): %d us\n", i + 1, MOTOR_PIN[i], us);
+  if (i == 0) m1WritePwm(us); else rcWriteUs(MOTOR_PIN[i], us);
+  Serial.printf("MOTOR M%d (GPIO%d): %d (1500 = stop)\n", i + 1, MOTOR_PIN[i], us);
   livePct[i] = pulseToPct(us);
 }
 
