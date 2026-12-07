@@ -48,8 +48,9 @@ Bluepad32 is **not used any more** (its 4.1.0 board package hides custom partiti
 Boards Manager package yet), so this builds on the normal Espressif core:
 
 1. Boards Manager → **esp32 by Espressif Systems**, version **3.x**.
-2. Libraries: **NimBLE-Arduino ≥ 2.0** (h2zero), **RTClib** (Adafruit), **ESP Async WebServer** + **Async TCP**
-   (mathieucarbou or ESP32Async forks).
+2. Libraries: **NimBLE-Arduino ≥ 2.0** (h2zero), **RTClib** (Adafruit), **ESPAsyncWebServer ≥ 3.7** + **AsyncTCP ≥ 3.3**
+   from the **ESP32Async** organisation (or the recent mathieucarbou forks). **Remove the old `me-no-dev` copies** — with
+   core 3.x they crash at start-up: `assert failed: tcp_alloc … Required to lock TCPIP core functionality!`.
 3. Board **ESP32S3 Dev Module**, then:
    - Flash Size **16MB (128Mb)**, Flash Mode QIO 80 MHz
    - PSRAM **OPI PSRAM** (N16R8 = octal)

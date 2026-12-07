@@ -1028,6 +1028,7 @@ void setup() {
   vTaskPrioritySet(nullptr, CONTROL_PRIO);         // loop() = control task
   Serial.println("\n=== HapticDC v2 (ESP32-S3) ===");
   Serial.printf("PSRAM: %u KB free\n", (unsigned)(ESP.getFreePsram() / 1024));
+  if (!ESP.getFreePsram()) Serial.println("WARN: PSRAM not enabled — set Tools > PSRAM > OPI PSRAM (log buffer falls back to 4 KB heap).");
 
   // Quiet the SD driver while polling for a card that isn't there.
   const char* noisy[] = { "sdmmc_common", "sdmmc_cmd", "sdmmc_init", "sdmmc_sd", "sdmmc_req", "vfs_fat_sdmmc", "diskio_sdmmc", "sdspi_host" };
