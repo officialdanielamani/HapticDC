@@ -46,16 +46,16 @@ Max-power caps apply to both control paths at one choke point.
 |---|---|---|
 | DS3231 SDA / SCL | 1 / 2 | the board's QWIIC header |
 | PZEM-017 RS485 RX / TX | 5 / 4 | UART1, 9600 8N2. RX ← converter TXD, TX → converter RXD |
-| Motor 1 (MDDS30 RC) | 6 | |
-| Motor 2 (MDDRC10 RC1) | 7 | |
-| Motor 3 (MDDRC10 RC2) | 15 | |
+| Motor 1 (MDDS30 RC) | 21 | not a camera pin |
+| Motor 2 (MDDRC10 RC1) | 47 | |
+| Motor 3 (MDDRC10 RC2) | 14 | |
 | microSD CLK / CMD / D0 | 39 / 38 / 40 | fixed on the PCB, SD_MMC **1-bit** mode |
 | Status NeoPixel | 48 | blue blink = no pad, green = pad, red = recording, amber = paused |
 | Serial monitor | 43 / 44 | CH343 USB port, 115200 |
 
 Avoided on purpose: 0/3/45/46 (strapping), 19/20 (native USB), 26–32 (flash), 35–37 (octal PSRAM), 38–40 (SD).
-GPIO 4–18 are the camera-connector pins; they are only free because **no camera is fitted**.
-Spare: 8–14, 16–18. ADC2 (GPIO 11–20) is irrelevant — `analogRead()` is never used.
+GPIO 4–18 (except 14) are camera pins — the motor outputs deliberately avoid them, because a fitted camera drives 6 (VSYNC), 7 (HREF) and 15 (XCLK).
+Spare: 41, 42. ADC2 (GPIO 11–20) is irrelevant — `analogRead()` is never used.
 
 ## Arduino IDE setup
 

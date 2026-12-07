@@ -47,18 +47,19 @@
  *   DS3231 RTC (I2C)    SDA=GPIO1  SCL=GPIO2   (the board's QWIIC header)
  *   PZEM-017 RS485      UART1  RX=GPIO5 ◄── converter TXD
  *                              TX=GPIO4 ──► converter RXD   (9600 8N2)
- *   MDDS30 (Motor 1)    GPIO6  → RC1 (or RC2, match your terminal block)
- *   MDDRC10 (Motor 2)   GPIO7  → RC1
- *   MDDRC10 (Motor 3)   GPIO15 → RC2
+ *   MDDS30 (Motor 1)    GPIO21 → RC1 (or RC2, match your terminal block)
+ *   MDDRC10 (Motor 2)   GPIO47 → RC1
+ *   MDDRC10 (Motor 3)   GPIO14 → RC2
  *   microSD (on board)  CLK=39 CMD=38 D0=40, SD_MMC 1-bit — fixed by the PCB
  *   Status NeoPixel     GPIO48 (on board)
  *   Serial monitor      UART0 GPIO43/44 via the CH343 USB port (115200)
  *
  *   Deliberately NOT used: GPIO0/3/45/46 (strapping), 19/20 (native USB),
  *   26-32 (flash), 35-37 (octal PSRAM), 38-40 (SD card), 43/44 (UART0).
- *   GPIO4-18 are the camera-connector pins — they are free ONLY because no
- *   camera module is plugged in. Do not fit a camera with this wiring.
- *   Free spare headers: GPIO8-14, 16-18.
+ *   GPIO4-18 (except 14) are the camera pins. Motors use 21/47/14, which a
+ *   fitted camera never touches. PZEM on 4/5 shares the camera's SCCB lines
+ *   (harmless: UART idles high, same as the I2C pull-ups).
+ *   Free spare headers: GPIO41, 42.
  *
  * CONTROLS
  * ----------------------------------------------------------------------
@@ -115,9 +116,9 @@ const uint8_t AP_MAX_CONN = 4;
 #define I2C_SCL_PIN      2
 #define PZEM_RX_PIN      5      // ← RS485 converter TXD
 #define PZEM_TX_PIN      4      // → RS485 converter RXD
-#define MDDS30_RC1_PIN   6
-#define RC_M2_PIN        7
-#define RC_M3_PIN        15
+#define MDDS30_RC1_PIN   21     // not a camera pin (6/7/15 are OV2640 VSYNC/HREF/XCLK)
+#define RC_M2_PIN        47
+#define RC_M3_PIN        14
 #define SD_CLK_PIN       39
 #define SD_CMD_PIN       38
 #define SD_D0_PIN        40
@@ -387,6 +388,7 @@ static void writeMotor(int i, int us) {
   if (us == pulseUs[i]) return;
   pulseUs[i] = us;
   rcWriteUs(MOTOR_PIN[i], us);
+  Serial.printf("MOTOR M%d (GPIO%d): %d us\n", i + 1, MOTOR_PIN[i], us);
   livePct[i] = pulseToPct(us);
 }
 
