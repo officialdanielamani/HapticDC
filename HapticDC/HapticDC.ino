@@ -381,7 +381,7 @@ int applyMotorCap(int us, float capPct) {
 // DIP switches to RC + INDEPENDENT mode (see the old sketch notes), reset it,
 // and power the ESP32 before the driver.
 // M1 (MDDS30) uses PWM mode, locked anti-phase: 50% duty = stop, 0% = full
-// reverse, 100% = full forward (20 kHz). DIP 10110011. M2/M3 stay RC pulses.
+// reverse, 100% = full forward (20 kHz). DIP 10100011. M2/M3 stay RC pulses.
 const int M1_PWM_HZ = 20000, M1_PWM_BITS = 10;
 static void m1WritePwm(int us) {             // us in the same 1000..2000 units as the other motors
   us = constrain(us, RC_MIN_US, RC_MAX_US);

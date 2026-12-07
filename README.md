@@ -46,7 +46,7 @@ Max-power caps apply to both control paths at one choke point.
 |---|---|---|
 | DS3231 SDA / SCL | 1 / 2 | the board's QWIIC header |
 | PZEM-017 RS485 RX / TX | 5 / 4 | UART1, 9600 8N2. RX ← converter TXD, TX → converter RXD |
-| Motor 1 (MDDS30 **PWM** → AN1) | 21 | 20 kHz, locked anti-phase, DIP `10110011` |
+| Motor 1 (MDDS30 **PWM** → AN1) | 21 | 20 kHz, locked anti-phase, DIP `10100011` |
 | Motor 2 (MDDRC10 RC1) | 47 | |
 | Motor 3 (MDDRC10 RC2) | 14 | |
 | microSD CLK / CMD / D0 | 39 / 38 / 40 | fixed on the PCB, SD_MMC **1-bit** mode |
@@ -105,6 +105,6 @@ Boards Manager package yet), so this builds on the normal Espressif core:
 
 * **PZEM-017 shunt:** factory default range is 100 A, which matches your shunt — nothing to program.
   Haptic A/W maxima are validated against 100 A / 30 kW.
-* **MDDS30** runs in PWM mode (locked anti-phase, 50 % = stop): DIP SW1–8 = `10110011` (SW1 up, SW2 down, SW3–4 up, SW5–6 down, SW7–8 up), signal on AN1 (left motor terminal), common GND, press RESET after changing the DIP.
+* **MDDS30** runs in PWM mode (locked anti-phase, 50 % = stop): DIP SW1–8 = `10100011` (SW1 up, SW2 down, SW3 up, SW4 down = independent left, SW5–6 down, SW7–8 up), signal on AN1 only (AN2 and NC left open; left motor terminal), common GND, press RESET after changing the DIP.
 * **SD removal** is detected on the next access (idle probe every 2 s, or a failed write, which ends the recording with an error and the pad's error rumble).
 * Downloads are streamed from the async task; the control loop is unaffected, but a very large download can delay other web traffic.
