@@ -493,8 +493,16 @@ static void storageMaintain() {
 
   if (!flashMounted && now - lastFlashTry > 10000) {
     lastFlashTry = now;
-    flashMounted = LittleFS.begin(true);                    // format on first use
-    Serial.println(flashMounted ? "FLASH: LittleFS mounted." : "FLASH: LittleFS mount FAILED");
+    static bool formatted = false;
+    flashMounted = LittleFS.begin(true);                    // formats automatically if the mount fails
+    if (!flashMounted && !formatted) {                      // belt and braces: explicit format, once
+      formatted = true;
+      Serial.println("FLASH: mount failed (normal on the first boot after a partition-table change) — formatting, this takes a few seconds...");
+      LittleFS.format();
+      flashMounted = LittleFS.begin(true);
+    }
+    if (flashMounted) Serial.printf("FLASH: LittleFS mounted, %u KB total.\n", (unsigned)(LittleFS.totalBytes() / 1024));
+    else Serial.println("FLASH: LittleFS mount FAILED — check Tools > Partition Scheme = Custom (partitions.csv in the sketch folder); logging will use the SD card only.");
   }
   if (!sdMounted) {
     if (now - lastTry >= SD_RETRY_MS) { lastTry = now; tryMountSd(); }
