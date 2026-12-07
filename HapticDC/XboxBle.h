@@ -131,14 +131,25 @@ class XboxBle : public NimBLEClientCallbacks {
   }
 
   bool connectOnce() {
+    static uint32_t scans = 0;
     NimBLEScan* scan = NimBLEDevice::getScan();
     scan->setActiveScan(true);                                  // need the scan response (name)
-    scan->setInterval(100); scan->setWindow(99);
+    scan->setInterval(100); scan->setWindow(60);                // 60 % duty: leaves airtime for the WiFi AP
     NimBLEScanResults res = scan->getResults(2500, false);      // blocking, this task only
+    scans++;
+    bool verbose = (scans <= 3 || scans % 10 == 0);             // don't spam the log forever
+    if (verbose) Serial.printf("XBOX: scan #%u — %d BLE device(s) in range\n", (unsigned)scans, res.getCount());
+
     const NimBLEAdvertisedDevice* target = nullptr;
     for (int i = 0; i < res.getCount(); i++) {
       const NimBLEAdvertisedDevice* d = res.getDevice(i);
-      if (d->getName().find("Xbox") != std::string::npos && d->isAdvertisingService(NimBLEUUID((uint16_t)0x1812))) { target = d; break; }
+      bool hid  = d->isAdvertisingService(NimBLEUUID((uint16_t)0x1812));
+      bool name = d->getName().find("Xbox") != std::string::npos;
+      bool pad  = hid && d->getAppearance() == 0x03C4;          // HID "gamepad" appearance
+      if (verbose)
+        Serial.printf("  %s  rssi %d  \"%s\"  hid=%d appearance=0x%04X%s\n", d->getAddress().toString().c_str(),
+                      d->getRSSI(), d->getName().c_str(), hid, d->getAppearance(), (name || pad) ? "  <== candidate" : "");
+      if (!target && (name || pad)) target = d;
     }
     if (!target) return false;
     Serial.printf("XBOX: found %s — connecting\n", target->getAddress().toString().c_str());
@@ -147,11 +158,18 @@ class XboxBle : public NimBLEClientCallbacks {
     client_->setClientCallbacks(this, false);
     client_->setConnectionParams(12, 12, 0, 200);               // 15 ms interval, 2 s supervision timeout
     client_->setConnectTimeout(5000);
-    if (!client_->connect(target)) { Serial.println("XBOX: connect failed"); cleanup(); return false; }
-    if (!client_->secureConnection()) { Serial.println("XBOX: pairing/bonding failed — hold sync again"); cleanup(); return false; }
+    if (!client_->connect(target)) { Serial.println("XBOX: connect failed (pad not connectable — is it in pairing mode / already connected elsewhere?)"); cleanup(); return false; }
+    Serial.println("XBOX: link up — securing (pairing/bonding)…");
+    if (!client_->secureConnection()) {
+      // Most common cause: a stale bond from an earlier pairing the pad no longer knows about.
+      Serial.println("XBOX: pairing/bonding failed — clearing stored bond; hold sync and it will retry");
+      NimBLEDevice::deleteBond(target->getAddress());
+      client_->disconnect(); cleanup(); return false;
+    }
+    Serial.println("XBOX: secured — discovering HID service…");
 
     NimBLERemoteService* svc = client_->getService(NimBLEUUID((uint16_t)0x1812));
-    if (!svc) { Serial.println("XBOX: no HID service"); client_->disconnect(); cleanup(); return false; }
+    if (!svc) { Serial.println("XBOX: no HID service on this device"); client_->disconnect(); cleanup(); return false; }
 
     NimBLERemoteCharacteristic* firstWritable = nullptr;
     int subs = 0;
