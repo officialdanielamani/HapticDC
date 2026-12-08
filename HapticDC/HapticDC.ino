@@ -154,6 +154,13 @@ const float    REC_INTERVAL_MAX_S = 60.0f;
 const uint64_t MIN_FREE_BYTES     = 256ULL * 1024;   // refuse to start below
 const uint32_t LOG_FLUSH_MS       = 1000;            // max data-at-risk on power loss
 const uint32_t SD_RETRY_MS        = 4000;
+// Autosave: every AUTOSAVE_MS the open CSV is closed and re-opened (append) so the
+// file's size/directory entry is committed to the card — a power cut then loses
+// at most the last second of rows AND leaves a valid, listed file. 0 = disabled.
+#define AUTOSAVE_ENABLED 1                           // feature flag
+const uint32_t AUTOSAVE_MS        = 30000;
+// Hold pad button B this long (Bluetooth mode only) → stop recording + motors, rumble, reboot.
+const uint32_t PAD_REBOOT_HOLD_MS = 10000;
 const size_t   LOG_BUF_BYTES      = 32 * 1024;       // PSRAM if available
 
 // ---- Task priorities / cores ----------------------------------------------
@@ -488,6 +495,8 @@ static File     recFH;
 static char*    wbuf = nullptr;
 static size_t   wlen = 0, wcap = 0;
 static uint32_t lastFlushMs = 0;
+static char     recPath[48] = "";
+static uint32_t lastAutosaveMs = 0;
 static int64_t  nextDueUs = 0;
 static Pz       lastLogged = {};
 static bool     haveLogged = false;
@@ -589,6 +598,7 @@ static bool recStart() {
   snprintf(path, sizeof(path), "/%s.csv", stamp);
   for (int i = 1; fs.exists(path) && i < 100; i++) snprintf(path, sizeof(path), "/%s-%d.csv", stamp, i);
 
+  strlcpy(recPath, path, sizeof(recPath));
   recFH = fs.open(path, FILE_WRITE);
   if (!recFH) {
     setRecErr(s == ST_SD ? "Cannot create file on SD card" : "Cannot create file on flash");
@@ -603,6 +613,7 @@ static bool recStart() {
   portENTER_CRITICAL(&gMux); strlcpy(recFileName, path + 1, sizeof(recFileName)); recErr[0] = 0; portEXIT_CRITICAL(&gMux);
   recStore = s; haveLogged = false; nextDueUs = 0; lastSeqSeen = pzGet().seq;
   lastSpaceChk = millis();
+  lastAutosaveMs = millis();
   recState = 1;
   Serial.printf("REC: started → %s on %s\n", path, s == ST_SD ? "SD" : "FLASH");
   return true;
@@ -659,6 +670,17 @@ static void recordStep() {
   if (recState != 0 && now - lastFlushMs >= LOG_FLUSH_MS) {
     if (!bufFlush()) { recAbort("Write failed — storage removed?", true); return; }
   }
+#if AUTOSAVE_ENABLED
+  if (recState != 0 && now - lastAutosaveMs >= AUTOSAVE_MS) {
+    lastAutosaveMs = now;
+    int st = recStore;
+    if (!bufFlush()) { recAbort("Write failed — storage removed?", true); return; }
+    recFH.close();                                         // commits file size + directory entry
+    recFH = storeFS(st).open(recPath, FILE_APPEND);
+    if (!recFH) { recAbort("Autosave could not re-open the file", true); return; }
+    Serial.printf("REC: autosaved %s\n", recPath);
+  }
+#endif
   if (recState != 0 && now - lastSpaceChk >= 5000) {
     lastSpaceChk = now; refreshUsage();
     int s = recStore;
@@ -775,6 +797,21 @@ static bool readGamepad(Cmd& c) {
   if (abs(ry) < STICK_DEADZONE) ry = 0;
   if (abs(ry) >= abs(rx)) c.m2 = constrain(-ry * 100 / 512, -100, 100);
   else                    c.m3 = constrain( rx * 100 / 512, -100, 100);
+
+  // Hold B ≥ 10 s: safe stop + reboot (re-enters the Bluetooth pad search).
+  static uint32_t bDownMs = 0;
+  if (p.b) {
+    if (!bDownMs) bDownMs = millis();
+    else if (millis() - bDownMs >= PAD_REBOOT_HOLD_MS) {
+      Serial.println("PAD: B held 10 s — stopping recording + motors, rebooting");
+      stopAllMotors();
+      recRequest(REC_STOP, true, false);                 // no-op if idle
+      stopAllMotors();
+      xbox.rumble(255, 255, 900);
+      vTaskDelay(pdMS_TO_TICKS(1200));                   // let the rumble go out
+      ESP.restart();
+    }
+  } else bDownMs = 0;
 
   if (p.a && !lastA) recRequest(REC_START, false, true);
   if (p.b && !lastB) recRequest(REC_STOP, false, true);

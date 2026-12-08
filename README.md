@@ -98,6 +98,8 @@ Boards Manager package yet), so this builds on the normal Espressif core:
 * Header badges (WiFi mode): **live / reconnecting** and the round-trip **ms** (should sit well under 60 ms).
 * First use: press **Sync time** (DS3231 stores browser wall-clock time).
 * Recording: Start/Pause/Stop on the page, or pad **A / B / LB**. Files are `YYYYMMDD-HHMMSS.csv`
+* **Autosave** (`AUTOSAVE_ENABLED`, `AUTOSAVE_MS` = 30 s): while recording, the CSV is closed and re-opened every 30 s so the file is committed to the card. Set `AUTOSAVE_ENABLED 0` to disable.
+* **Hold pad B for 10 s** (Bluetooth mode only, `PAD_REBOOT_HOLD_MS`): stops recording and motors, rumbles the pad, then reboots into the pad search.
   on the SD card if detected, else internal flash. The files table tags each file `SD` / `FLASH`.
   A card inserted while idle is picked up within ~4 s; a recording already started on flash stays on flash.
 
