@@ -70,6 +70,13 @@ const char PAGE_HTML[] PROGMEM = R"HTMLPAGE(
   input[type=number],select{width:100%;background:#fbfcfd;border:1px solid var(--line);color:var(--ink);
     border-radius:8px;padding:9px 10px;font-size:17px;font-weight:600;font-family:var(--mono);font-variant-numeric:tabular-nums;}
   input[type=number]:focus,select:focus{outline:none;border-color:var(--xbox);}
+  input[type=text],input[type=password],input[type=url]{width:100%;background:#fbfcfd;border:1px solid var(--line);color:var(--ink);
+    border-radius:8px;padding:9px 10px;font-size:15px;font-family:inherit;}
+  input[type=text]:focus,input[type=password]:focus,input[type=url]:focus{outline:none;border-color:var(--xbox);}
+  .netbox{border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:12px;background:#fbfcfd;}
+  .netbox .top{display:flex;align-items:center;gap:10px;margin-bottom:10px;font-weight:600;}
+  .netbox .top label{display:flex;align-items:center;gap:6px;margin:0;font-size:14px;text-transform:none;letter-spacing:0;color:var(--ink);}
+  .chk{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin-top:6px;}
   input.err{border-color:var(--bad);background:var(--bad-bg);}
   .field .u{font-size:11px;color:var(--muted);margin-top:3px;}
 
@@ -282,6 +289,52 @@ const char PAGE_HTML[] PROGMEM = R"HTMLPAGE(
       <button class="primary" onclick="saveMotorCap()">Save motor power caps</button>
       <div class="msg" id="capmsg"></div>
     </div>
+  </div>
+
+  <!-- 4c. NETWORK -->
+  <div class="card">
+    <h2>Network &amp; remote files</h2>
+    <div class="sub" style="margin-bottom:14px">
+      Boot order: Bluetooth pad (60 s) &rarr; SSID-1 &rarr; SSID-2 &rarr; this access point. When the board joins
+      your WiFi it only serves the file list / downloads to your own server &mdash; no control, no web page.
+      Hold the board&rsquo;s <b>BOOT</b> button for 2 s (after it has started) to come back to this access point.
+      Saved keys and the token are never shown again; leave a field empty to keep it.
+    </div>
+    <datalist id="ssidlist"></datalist>
+    <div class="netbox">
+      <div class="top"><span>SSID-1</span><label><input type="checkbox" id="ne1"> enabled</label></div>
+      <div class="grid2">
+        <div class="field"><label>Network name</label><input type="text" id="ns1" list="ssidlist" maxlength="32" autocomplete="off" autocapitalize="off"></div>
+        <div class="field"><label>Key</label><input type="password" id="nk1" autocomplete="new-password"></div>
+      </div>
+      <div class="chk"><input type="checkbox" id="nx1"> forget the saved key (open network)</div>
+      <div class="savebar" style="margin-top:10px"><button onclick="scanNets()">Scan</button><button onclick="testNet(1)">Test SSID-1</button></div>
+    </div>
+    <div class="netbox">
+      <div class="top"><span>SSID-2 (backup)</span><label><input type="checkbox" id="ne2"> enabled</label></div>
+      <div class="grid2">
+        <div class="field"><label>Network name</label><input type="text" id="ns2" list="ssidlist" maxlength="32" autocomplete="off" autocapitalize="off"></div>
+        <div class="field"><label>Key</label><input type="password" id="nk2" autocomplete="new-password"></div>
+      </div>
+      <div class="chk"><input type="checkbox" id="nx2"> forget the saved key (open network)</div>
+      <div class="savebar" style="margin-top:10px"><button onclick="scanNets()">Scan</button><button onclick="testNet(2)">Test SSID-2</button></div>
+    </div>
+    <div class="netbox">
+      <div class="top"><span>Remote file access</span><label><input type="checkbox" id="nrel"> enabled</label></div>
+      <div class="field" style="margin-bottom:10px"><label>Server URL</label><input type="url" id="nsrv" placeholder="https://files.example.com" autocomplete="off" autocapitalize="off"></div>
+      <div class="grid2">
+        <div class="field"><label>Device token</label><input type="password" id="ntok" autocomplete="new-password"></div>
+        <div class="field"><label>Device name</label><input type="text" id="ndev" maxlength="23" autocomplete="off"></div>
+      </div>
+      <div class="chk"><input type="checkbox" id="nxt"> forget the saved token</div>
+    </div>
+    <div class="savebar">
+      <button class="primary" onclick="saveNet()">Save network settings</button>
+      <div class="msg" id="netmsg"></div>
+    </div>
+    <div class="msg" id="nettest"></div>
+    <div class="sub">Changes apply after a reboot (Reboot below). &ldquo;Test&rdquo; briefly joins that network; if this page
+      drops during a test, reconnect to the access point &mdash; the result is shown here.</div>
   </div>
 
   <!-- 5. CLOCK -->
@@ -516,6 +569,63 @@ function loadCfg(){
   });
 }
 
+/* ================= network ================= */
+function netBody(){
+  var b = new URLSearchParams();
+  [1,2].forEach(function(i){
+    b.set('s'+i, $('ns'+i).value); b.set('k'+i, $('nk'+i).value);
+    b.set('e'+i, $('ne'+i).checked ? '1' : '0'); b.set('x'+i, $('nx'+i).checked ? '1' : '0');
+  });
+  b.set('srv', $('nsrv').value); b.set('tok', $('ntok').value); b.set('dev', $('ndev').value);
+  b.set('rel', $('nrel').checked ? '1' : '0'); b.set('xt', $('nxt').checked ? '1' : '0');
+  return b.toString();
+}
+function saveNet(){
+  fetch('/setnet', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:netBody()})
+    .then(function(r){ return r.json(); })
+    .then(function(j){ msg('netmsg', j.ok, j.ok ? 'Saved. Reboot to apply.' : j.err); if(j.ok) loadNet(); })
+    .catch(function(){ msg('netmsg', false, 'Request failed.'); });
+}
+function loadNet(){
+  fetch('/netcfg').then(function(r){ return r.json(); }).then(function(j){
+    [1,2].forEach(function(i){
+      $('ns'+i).value = j['s'+i]; $('ne'+i).checked = !!j['e'+i]; $('nk'+i).value = ''; $('nx'+i).checked = false;
+      $('nk'+i).placeholder = j['k'+i] ? '\u2022\u2022\u2022\u2022\u2022\u2022 saved \u2014 empty keeps it' : '(none saved)';
+    });
+    $('nsrv').value = j.srv; $('ndev').value = j.dev; $('nrel').checked = !!j.rel; $('ntok').value = ''; $('nxt').checked = false;
+    $('ntok').placeholder = j.tok ? '\u2022\u2022\u2022\u2022\u2022\u2022 saved \u2014 empty keeps it' : '(none saved)';
+  });
+}
+function scanNets(){
+  msg('netmsg', true, 'Scanning\u2026 (this page may pause for a few seconds)');
+  fetch('/netscan?go=1').then(pollScan).catch(function(){ msg('netmsg', false, 'Scan failed.'); });
+}
+function pollScan(){
+  setTimeout(function(){
+    fetch('/netscan').then(function(r){ return r.json(); }).then(function(j){
+      if(j.state === 'scanning'){ pollScan(); return; }
+      var dl = $('ssidlist'); dl.innerHTML = '';
+      (j.nets || []).forEach(function(n){ var o = document.createElement('option'); o.value = n.s; o.label = n.s + '  (' + n.r + ' dBm)'; dl.appendChild(o); });
+      msg('netmsg', true, (j.nets || []).length + ' network(s) found \u2014 click the name field to pick one.');
+    }).catch(function(){ pollScan(); });
+  }, 1000);
+}
+function testNet(n){
+  msg('nettest', true, 'Testing SSID-' + n + '\u2026');
+  fetch('/nettest?n=' + n).then(function(r){ return r.json(); }).then(function(j){
+    if(!j.ok){ msg('nettest', false, j.err); return; }
+    pollTest();
+  }).catch(function(){ msg('nettest', false, 'Request failed.'); });
+}
+function pollTest(){
+  setTimeout(function(){
+    fetch('/netstatus').then(function(r){ return r.json(); }).then(function(j){
+      if(j.state === 1){ pollTest(); return; }
+      msg('nettest', j.state === 2, j.msg);
+    }).catch(function(){ msg('nettest', false, 'Lost the access point during the test \u2014 reconnect to it; the result will show here.'); setTimeout(pollTest, 4000); });
+  }, 1200);
+}
+
 /* ================= clock / reboot ================= */
 function syncTime(){
   var d = new Date();
@@ -524,12 +634,12 @@ function syncTime(){
     .then(function(j){ alert(j.ok ? 'RTC synced: ' + j.time : 'Sync failed: ' + j.err); });
 }
 function reboot(){
-  if(!confirm('Reboot the ESP32? WiFi turns off while it searches for the Xbox controller for 1 minute. If no controller is found, WiFi comes back.')) return;
+  if(!confirm('Reboot the ESP32? WiFi turns off while it searches for the Xbox controller for 1 minute. If none is found it tries your saved WiFi networks, then comes back as this access point.')) return;
   fetch('/reboot');
-  document.body.innerHTML = '<div style="padding:40px;text-align:center;font-family:sans-serif">Rebooting&hellip; searching for the Xbox controller for 1 minute. If none is found, reconnect to the <b>XboxHapticLogger</b> WiFi and reload this page.</div>';
+  document.body.innerHTML = '<div style="padding:40px;text-align:center;font-family:sans-serif">Rebooting&hellip; searching for the Xbox controller for 1 minute. If none is found it tries your saved WiFi networks, then this access point returns: reconnect to <b>XboxHapticLogger</b> and reload this page.</div>';
 }
 
-loadCfg(); loadFiles(); connect();
+loadCfg(); loadFiles(); loadNet(); connect();
 </script>
 </body>
 </html>

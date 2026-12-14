@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HapticDC files</title>
+<style>
+:root{--bg:#f2f4f6;--card:#fff;--line:#d8dfe6;--ink:#1a2733;--muted:#61707e;--ok:#107c10;--bad:#c0392b;--mono:ui-monospace,Menlo,Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+.wrap{max-width:860px;margin:0 auto;padding:16px 14px 48px}h1{font-size:18px;margin:4px 0 14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:12px}
+.dev{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center;cursor:pointer}
+.dev.sel{outline:2px solid var(--ok)}
+.pill{font:11px var(--mono);padding:2px 9px;border-radius:99px;border:1px solid var(--line);color:var(--muted)}
+.pill.on{color:#0b5c0b;background:#eef7ee;border-color:#a9d3a9}.pill.off{color:var(--bad);background:#fbeceb;border-color:#e3a9a3}
+.meta{font:12px var(--mono);color:var(--muted);margin-top:6px;display:flex;gap:14px;flex-wrap:wrap}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);font-size:14px}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.8px;color:var(--muted)}td.n{font-family:var(--mono)}
+a.btn,button{font:inherit;font-size:13px;padding:5px 12px;border-radius:7px;border:1px solid var(--line);background:#fff;color:var(--ink);cursor:pointer;text-decoration:none}
+a.btn:hover,button:hover{border-color:var(--ok);color:var(--ok)}.muted{color:var(--muted);font-size:13px}.bad{color:var(--bad)}
+</style></head><body><div class="wrap">
+<h1>HapticDC &middot; device files</h1>
+<div id="devs"></div>
+<div class="card" id="filesCard" style="display:none">
+  <div class="dev" style="cursor:default"><b id="fTitle">Files</b><button onclick="loadFiles()">Refresh</button></div>
+  <div id="fBody" class="muted" style="margin-top:10px"></div>
+</div>
+</div>
+<script>
+var sel=null;
+function $(i){return document.getElementById(i);}
+function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+function fmtB(b){return b<1024?b+' B':b<1048576?(b/1024).toFixed(1)+' KB':(b/1048576).toFixed(2)+' MB';}
+function ago(s){if(s==null)return 'never';if(s<90)return s+' s ago';if(s<5400)return Math.round(s/60)+' min ago';return Math.round(s/3600)+' h ago';}
+function loadDevs(){
+  fetch('/api/devices').then(function(r){return r.json();}).then(function(ds){
+    var h='';
+    ds.forEach(function(d){
+      var i=d.info||{}, rec=['idle','RECORDING','paused'][i.rec||0];
+      h+='<div class="card"><div class="dev'+(sel===d.id?' sel':'')+'" onclick="pick(\''+esc(d.id)+'\')">'
+        +'<div><b>'+esc(i.name||d.id)+'</b> <span class="muted">('+esc(d.id)+')</span></div>'
+        +'<span class="pill '+(d.online?'on':'off')+'">'+(d.online?'online':'offline')+' &middot; seen '+ago(d.age)+'</span></div>'
+        +(d.info&&i.ip?'<div class="meta"><span>IP '+esc(i.ip)+'</span><span>SSID '+esc(i.ssid||'?')+'</span><span>'+(i.rssi||'?')+' dBm</span>'
+        +'<span>'+rec+'</span>'+(i.pz?'<span>'+(+i.v).toFixed(2)+' V '+(+i.a).toFixed(2)+' A '+(+i.w).toFixed(1)+' W</span>':'')
+        +(i.sd?'<span>SD '+fmtB(i.su)+'/'+fmtB(i.st)+'</span>':'')+(i.fl?'<span>Flash '+fmtB(i.fu)+'/'+fmtB(i.ft)+'</span>':'')
+        +'<span>up '+Math.round((i.up||0)/60)+' min</span></div>':'')+'</div>';
+    });
+    $('devs').innerHTML=h||'<div class="card muted">No devices configured.</div>';
+  });
+}
+function pick(id){sel=id;loadDevs();loadFiles();}
+function loadFiles(){
+  if(!sel)return; $('filesCard').style.display='block'; $('fTitle').textContent='Files on '+sel; $('fBody').textContent='Asking the device…';
+  fetch('/api/devices/'+encodeURIComponent(sel)+'/files').then(function(r){if(!r.ok)throw new Error(r.status===503?'Device is offline.':r.status===504?'Device did not answer.':'Error '+r.status);return r.json();})
+  .then(function(fs){
+    if(!fs.length){$('fBody').textContent='No CSV files on the device.';return;}
+    fs.sort(function(a,b){return a.n<b.n?1:-1;});
+    var h='<table><tr><th>File</th><th>Size</th><th>Storage</th><th></th></tr>';
+    fs.forEach(function(f){
+      h+='<tr><td class="n">'+esc(f.n)+'</td><td>'+fmtB(f.s)+'</td><td>'+(f.d===0?'SD':'Flash')+'</td><td>'
+        +(f.r?'<span class="muted">recording…</span>':'<a class="btn" href="/d/'+encodeURIComponent(sel)+'/'+f.d+'/'+encodeURIComponent(f.n)+'">Download</a>')+'</td></tr>';
+    });
+    $('fBody').innerHTML=h+'</table>';
+  }).catch(function(e){$('fBody').innerHTML='<span class="bad">'+esc(e.message)+'</span>';});
+}
+loadDevs(); setInterval(loadDevs,10000);
+</script></body></html>

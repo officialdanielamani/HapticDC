@@ -3,6 +3,7 @@
 Xbox-controller haptic motor control + PZEM-017 data logger, rewritten for the
 **ESP32-S3 N16R8** (GOOUUU ESP32-S3-CAM board, camera unused).
 Sketch folder: [`HapticDC/`](HapticDC/) — `HapticDC.ino`, `XboxBle.h`, `webpage.h`, `partitions.csv`.
+Remote-file relay server (Docker): [`server/`](server/).
 
 > **Status:** written against the ESP32 Arduino core 3.x / NimBLE-Arduino 2.x / ESPAsyncWebServer APIs and
 > syntax-checked, but **not yet compiled or run on hardware**. The Xbox BLE byte layouts in `XboxBle.h` are
@@ -28,17 +29,60 @@ Power on ─► BLUETOOTH MODE: scan for the Xbox pad up to 60 s  (no WiFi, no w
               │ pad found → stay here; the pad auto-reconnects if the link drops
               │ no pad in 60 s → restart
               ▼
-            WIFI MODE: access point + web UI                  (Bluetooth completely off)
-              │ web "Reboot" button or power cycle
-              ▼
-            plain restart → Bluetooth search again
+            WIFI CHAIN (only if remote file access is configured):
+              SSID-1 in range? connect (12 s)  →  else SSID-2  →  else ↓
+              │ connected                                │ nothing available / not configured
+              ▼                                          ▼
+            STA MODE: file relay only                  AP MODE: access point + web UI
+            (no web server, no motors,                 (control, recording, settings;
+             no Bluetooth; dials OUT to your server)    Bluetooth off)
+              │                                          │
+              │ hold BOOT 2 s → AP mode                  │ web "Reboot" button or power cycle
+              ▼                                          ▼
+            (power cycle → Bluetooth search)            plain restart → Bluetooth search again
 ```
 
 The mode flag is cleared as soon as it is read, so *any* reboot starts with the Bluetooth search.
-PZEM, RTC, SD/flash logging and the motor power caps work in both modes. NeoPixel: blue blink = searching,
-green = pad connected, cyan = WiFi mode, red = recording, amber = paused.
+PZEM, RTC, SD/flash logging and the motor power caps work in every mode. NeoPixel: blue blink = searching,
+green = pad connected, cyan = AP mode, magenta = STA / file relay, red = recording, amber = paused.
 Failsafes: web input older than 300 ms → motors 0; pad link loss (2 s BLE timeout) → motors 0.
 Max-power caps apply to both control paths at one choke point.
+
+**BOOT button (GPIO0):** hold it for 2 s *after the board has started* (in Bluetooth search or STA mode) to restart straight
+into AP mode. GPIO0 is a strapping pin — never hold it while powering up or pressing reset (that enters the serial bootloader).
+In STA mode nothing can start a recording (no pad, no web page) — start recordings in Bluetooth or AP mode; STA mode is for
+fetching files, plus live V/A/W and status on the server page.
+
+## Remote file access (WiFi client + Docker relay + Cloudflare Tunnel)
+
+```
+Browser (anywhere) ─HTTPS─► Cloudflare ─tunnel─► relay container (your Celeron)
+                                                      ▲
+ESP32 (office WiFi) ── outbound HTTPS long-poll ──────┘   files stay on the SD card / flash
+```
+
+The ESP32 never accepts incoming connections. It polls `POST /api/device/poll` (25 s hold, sends a heartbeat with IP, SSID,
+RSSI, V/A/W, storage); the server answers with a read-only job — `list`, or `get <name> <offset> <length>` — and streams the
+bytes through to your browser in 2 MiB pieces (HTTP Range supported). Nothing is stored on the server. The file being recorded
+is listed but locked until the recording stops.
+
+**1 — Server** (`server/`)
+1. In Cloudflare Zero Trust → Networks → Tunnels create a tunnel, copy its token; add a *public hostname*
+   (e.g. `files.example.com`) → service `http://relay:8000`.
+2. On the Celeron: `cd server && cp .env.example .env`, edit it (admin password, one token per device from
+   `openssl rand -hex 24`, tunnel token), then `docker compose up -d --build`.
+3. Open `https://files.example.com`, log in with `ADMIN_USER` / `ADMIN_PASS`. Optionally also put Cloudflare Access in front.
+
+**2 — ESP32** (AP mode page → *Network & remote files*)
+* SSID-1 / SSID-2 (+ keys, enable switches, *Scan*, *Test*), server URL `https://files.example.com`, the device token
+  from `.env`, a device name, *Remote file access: enabled* → **Save**, then **Reboot**.
+* Keys and the token are stored in NVS and are never sent back to the page (empty field = keep).
+* The boot chain only runs when at least one SSID is enabled **and** the server URL + token are set; otherwise it goes straight to AP mode.
+* Hidden SSIDs are not supported (the board only tries networks it can see in a scan).
+
+**TLS verification:** by default the ESP32 encrypts but does **not** verify the server certificate (`RELAY_CA_PEM` is empty in
+the sketch). To verify, paste the PEM of the root CA that signs your hostname's certificate chain into `RELAY_CA_PEM`
+(`openssl s_client -showcerts -connect files.example.com:443`, take the last certificate in the chain, or the matching public root).
 
 ## Pin map (all digital use — unaffected by WiFi/BT)
 

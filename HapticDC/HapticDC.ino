@@ -11,8 +11,12 @@
  *                        │         the pad auto-reconnects if the link drops)
  *                        │ not found in 60 s → set NVS flag, restart
  *                        ▼
- *                     WIFI MODE: softAP + web UI (no Bluetooth at all)
- *                        │ web "Reboot" button / power cycle
+ *                     WIFI CHAIN: SSID-1 → SSID-2 (only if remote file access is set up)
+ *                        │ joined → STA MODE: file relay only (outbound HTTPS to your
+ *                        │          server; no web server / motors / Bluetooth)
+ *                        │ nothing available → AP MODE: softAP + web UI (no Bluetooth)
+ *                        │   BOOT button 2 s (non-AP modes) → AP MODE
+ *                        │   AP web "Reboot" button / power cycle
  *                        ▼
  *                     plain restart → Bluetooth search again
  *
@@ -86,6 +90,8 @@
 // ==========================================================================
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include <ESPAsyncWebServer.h>
 #include <SD_MMC.h>
 #include <LittleFS.h>
@@ -147,6 +153,16 @@ const uint32_t WEB_MOTOR_TIMEOUT_MS   = 300; // page sends every 40 ms while hel
 const uint32_t RUMBLE_UPDATE_MS       = 100;
 const uint32_t BT_SEARCH_TIMEOUT_MS   = 60000;   // no pad within this → WiFi mode
 const uint32_t TELEMETRY_MS           = 200;
+
+// ---- Network (WiFi client + remote file access) ------------------------------
+#define BOOT_BTN_PIN                0             // board BOOT button (strapping pin: press only AFTER boot)
+const uint32_t BOOT_BTN_HOLD_MS      = 2000;      // hold → restart into AP / settings mode
+const uint32_t WIFI_CONNECT_TIMEOUT_MS = 12000;   // per SSID
+const uint32_t STA_LOST_RESTART_MS   = 180000;    // WiFi gone this long → re-run the boot chain
+// TLS to your server. Leave empty = encrypted but the server certificate is NOT verified
+// (a man-in-the-middle could read the token). To verify, paste the ROOT CA PEM of your
+// server's certificate chain here (see README, "Remote file access").
+static const char RELAY_CA_PEM[] = "";
 
 // ---- Recording -------------------------------------------------------------
 const float    REC_INTERVAL_MIN_S = 0.2f;
@@ -240,7 +256,9 @@ static uint32_t          recNextId = 1;
 uint32_t rebootAtMs = 0;
 
 // Operating mode (decided once at boot, see header)
-enum { MODE_BLUETOOTH = 0, MODE_WIFI = 1 };
+// MODE_WIFI = access-point mode (web UI, control, settings); MODE_STA = joined your WiFi (file relay only)
+enum { MODE_BLUETOOTH = 0, MODE_WIFI = 1, MODE_STA = 2 };
+enum { BOOT_BT = 0, BOOT_CHAIN = 1, BOOT_AP = 2 };     // NVS boot flag (cleared on read)
 static int      operatingMode = MODE_BLUETOOTH;
 static bool     everConnected = false;           // once true, never falls back to WiFi
 static uint32_t btSearchStart = 0;
@@ -866,7 +884,8 @@ static void statusLedTask() {
   uint8_t r = 0, g = 0, b = 0;
   if (recState == 1) { r = ph ? 24 : 6; }
   else if (recState == 2) { r = 16; g = 8; }
-  else if (operatingMode == MODE_WIFI) { g = 8; b = 8; }
+  else if (operatingMode == MODE_WIFI) { g = 8; b = 8; }          // cyan = AP mode
+  else if (operatingMode == MODE_STA)  { r = 8; b = 10; }         // magenta = file relay
   else if (ctlConnected)  { g = 10; }
   else                    { b = ph ? 12 : 1; }
   neopixelWrite(STATUS_LED_PIN, r, g, b);
@@ -877,16 +896,25 @@ static void statusLedTask() {
 // ==========================================================================
 int readBootMode() {
   prefs.begin("boot", false);
-  int m = prefs.getUChar("mode", MODE_BLUETOOTH);
-  prefs.putUChar("mode", MODE_BLUETOOTH);          // always clear: next reboot searches BT again
+  int m = prefs.getUChar("mode", BOOT_BT);
+  prefs.putUChar("mode", BOOT_BT);          // always clear: next reboot searches BT again
   prefs.end();
   return m;
 }
 void requestWifiModeAndRestart() {
   prefs.begin("boot", false);
-  prefs.putUChar("mode", MODE_WIFI);
+  prefs.putUChar("mode", BOOT_CHAIN);
   prefs.end();
-  Serial.println("MODE: no controller within 60 s → restarting into WiFi mode");
+  Serial.println("MODE: restarting into the WiFi chain (SSID-1 → SSID-2 → AP)");
+  stopAllMotors();
+  delay(100);
+  ESP.restart();
+}
+void requestApModeAndRestart() {
+  prefs.begin("boot", false);
+  prefs.putUChar("mode", BOOT_AP);
+  prefs.end();
+  Serial.println("MODE: BOOT button held → restarting into AP / settings mode");
   stopAllMotors();
   delay(100);
   ESP.restart();
@@ -1043,7 +1071,7 @@ static bool safeCsvName(const String& n) {
 }
 static bool storeOk(int s) { return s == ST_SD ? sdMounted : flashMounted; }
 
-static void handleFiles(AsyncWebServerRequest* r) {
+static String buildFilesJson() {
   String j = "[";
   bool first = true;
   char rf[40]; portENTER_CRITICAL(&gMux); strlcpy(rf, recFileName, sizeof(rf)); portEXIT_CRITICAL(&gMux);
@@ -1067,8 +1095,9 @@ static void handleFiles(AsyncWebServerRequest* r) {
     }
   }
   j += "]";
-  sendJson(r, j);
+  return j;
 }
+static void handleFiles(AsyncWebServerRequest* r) { sendJson(r, buildFilesJson()); }
 
 static void handleDownload(AsyncWebServerRequest* r) {
   String n = arg(r, "f"); int s = arg(r, "d").toInt();
@@ -1083,6 +1112,347 @@ static void handleDelete(AsyncWebServerRequest* r) {
       (recState != 0 && recStore == s && n == rf)) { sendJson(r, "{\"ok\":false}"); return; }
   bool ok = storeFS(s).remove("/" + n);
   sendJson(r, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+}
+
+// ==========================================================================
+// 14b. NETWORK — WiFi-client chain (SSID-1 → SSID-2), settings, remote-file relay
+// ==========================================================================
+// STA mode is a FILE-RETRIEVAL mode only: no web server is started (nothing
+// listens on your LAN), no motor control, no Bluetooth. The board dials OUT to
+// your server over HTTPS (long-poll) and answers two read-only requests:
+//   list  → the CSV file list        get <name> <offset> <len> → file bytes
+// Files never leave the SD card / flash unless you ask for them on the server page.
+struct NetCfg {
+  char    ssid[2][33];
+  char    key[2][65];
+  uint8_t en[2];
+  char    dev[24];                 // label shown on the server page
+  char    server[96];              // https://files.example.com
+  char    token[72];               // per-device bearer token
+  uint8_t relay;                   // remote file access on/off
+};
+static NetCfg netCfg;
+
+static NetCfg getNet() { portENTER_CRITICAL(&gMux); NetCfg c = netCfg; portEXIT_CRITICAL(&gMux); return c; }
+
+static void loadNetCfg() {
+  NetCfg c; memset(&c, 0, sizeof(c));
+  Preferences p;
+  if (p.begin("net", true)) {
+    for (int i = 0; i < 2; i++) {
+      char k[4];
+      snprintf(k, sizeof(k), "s%d", i + 1); p.getString(k, c.ssid[i], sizeof(c.ssid[i]));
+      snprintf(k, sizeof(k), "k%d", i + 1); p.getString(k, c.key[i],  sizeof(c.key[i]));
+      snprintf(k, sizeof(k), "e%d", i + 1); c.en[i] = p.getUChar(k, 0);
+    }
+    p.getString("dev", c.dev, sizeof(c.dev));
+    p.getString("srv", c.server, sizeof(c.server));
+    p.getString("tok", c.token, sizeof(c.token));
+    c.relay = p.getUChar("rel", 0);
+    p.end();
+  }
+  if (!c.dev[0]) strlcpy(c.dev, "hapticdc", sizeof(c.dev));
+  portENTER_CRITICAL(&gMux); netCfg = c; portEXIT_CRITICAL(&gMux);
+}
+
+static void saveNetCfg(const NetCfg& c) {
+  Preferences p;
+  if (!p.begin("net", false)) return;
+  for (int i = 0; i < 2; i++) {
+    char k[4];
+    snprintf(k, sizeof(k), "s%d", i + 1); p.putString(k, c.ssid[i]);
+    snprintf(k, sizeof(k), "k%d", i + 1); p.putString(k, c.key[i]);
+    snprintf(k, sizeof(k), "e%d", i + 1); p.putUChar(k, c.en[i]);
+  }
+  p.putString("dev", c.dev); p.putString("srv", c.server); p.putString("tok", c.token); p.putUChar("rel", c.relay);
+  p.end();
+  portENTER_CRITICAL(&gMux); netCfg = c; portEXIT_CRITICAL(&gMux);
+}
+
+static String jsonEsc(const String& s) {
+  String o; o.reserve(s.length() + 4);
+  for (size_t i = 0; i < s.length(); i++) {
+    char ch = s[i];
+    if (ch == '"' || ch == '\\') { o += '\\'; o += ch; }
+    else if ((uint8_t)ch < 0x20) o += ' ';
+    else o += ch;
+  }
+  return o;
+}
+
+// BOOT button (GPIO0) held ≥ 2 s → restart into the AP (settings) mode.
+// NOTE: GPIO0 is a strapping pin — never hold it while powering up / resetting,
+// that enters the serial bootloader. Press it AFTER the board is running.
+static bool bootBtnLongPress() {
+  static uint32_t down = 0;
+  if (digitalRead(BOOT_BTN_PIN) == LOW) { if (!down) down = millis(); return millis() - down >= BOOT_BTN_HOLD_MS; }
+  down = 0; return false;
+}
+
+// Tries SSID-1 then SSID-2 (only networks that are actually in range). Blocking,
+// runs once from setup(). Returns true when connected.
+static bool connectStaChain() {
+  NetCfg c = getNet();
+  bool any = false;
+  for (int i = 0; i < 2; i++) if (c.en[i] && c.ssid[i][0]) any = true;
+  if (!any || !c.relay || !c.server[0] || !c.token[0]) {
+    Serial.println("NET: no enabled SSID, or remote file access not configured → AP mode");
+    return false;
+  }
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.setHostname("hapticdc");
+  Serial.println("NET: scanning for configured networks…");
+  int n = WiFi.scanNetworks();
+  for (int i = 0; i < 2; i++) {
+    if (!c.en[i] || !c.ssid[i][0]) continue;
+    bool seen = (n < 0);                                   // scan failed → just try
+    for (int k = 0; k < n && !seen; k++) if (WiFi.SSID(k) == c.ssid[i]) seen = true;
+    if (!seen) { Serial.printf("NET: SSID-%d \"%s\" not in range\n", i + 1, c.ssid[i]); continue; }
+    Serial.printf("NET: connecting to SSID-%d \"%s\"…\n", i + 1, c.ssid[i]);
+    WiFi.begin(c.ssid[i], c.key[i][0] ? c.key[i] : nullptr);
+    uint32_t t0 = millis();
+    while (millis() - t0 < WIFI_CONNECT_TIMEOUT_MS) {
+      if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf("NET: connected to \"%s\", IP %s, RSSI %d dBm\n", c.ssid[i], WiFi.localIP().toString().c_str(), WiFi.RSSI());
+        WiFi.scanDelete();
+        return true;
+      }
+      if (bootBtnLongPress()) { Serial.println("NET: BOOT button held → AP mode"); WiFi.disconnect(true); WiFi.scanDelete(); return false; }
+      delay(100);
+    }
+    Serial.printf("NET: SSID-%d failed (status %d) — wrong key?\n", i + 1, (int)WiFi.status());
+    WiFi.disconnect(true);
+  }
+  WiFi.scanDelete();
+  Serial.println("NET: no configured network available → AP mode");
+  return false;
+}
+
+// ---- Remote-file relay (runs only in STA mode) ----------------------------
+static bool jStr(const String& j, const char* key, char* out, size_t n) {
+  String k = String("\"") + key + "\":\"";
+  int i = j.indexOf(k); if (i < 0) return false;
+  i += k.length();
+  int e = j.indexOf('"', i); if (e < 0) return false;
+  strlcpy(out, j.substring(i, e).c_str(), n);
+  return true;
+}
+static long jNum(const String& j, const char* key, long def) {
+  String k = String("\"") + key + "\":";
+  int i = j.indexOf(k); if (i < 0) return def;
+  return strtol(j.c_str() + i + k.length(), nullptr, 10);
+}
+
+static String buildHeartbeat(const NetCfg& c) {
+  Pz s = pzGet();
+  char b[360];
+  snprintf(b, sizeof(b),
+    "\",\"rssi\":%d,\"up\":%lu,\"rec\":%d,\"pz\":%d,\"v\":%.2f,\"a\":%.3f,\"w\":%.1f,"
+    "\"sd\":%d,\"fl\":%d,\"su\":%llu,\"st\":%llu,\"fu\":%llu,\"ft\":%llu}",
+    WiFi.RSSI(), (unsigned long)(millis() / 1000), (int)recState, s.online, s.v, s.a, s.p,
+    (int)sdMounted, (int)flashMounted,
+    (unsigned long long)storUsed[ST_SD], (unsigned long long)storTotal[ST_SD],
+    (unsigned long long)storUsed[ST_FLASH], (unsigned long long)storTotal[ST_FLASH]);
+  return String("{\"name\":\"") + jsonEsc(c.dev) + "\",\"ip\":\"" + WiFi.localIP().toString() +
+         "\",\"ssid\":\"" + jsonEsc(WiFi.SSID()) + b;
+}
+
+static bool relayBegin(HTTPClient& http, WiFiClientSecure& cl, const NetCfg& c, const String& path, uint16_t timeoutMs) {
+  if (!http.begin(cl, String(c.server) + path)) return false;
+  http.setReuse(false);                                    // fresh connection per request: no stale keep-alive sockets
+  http.setConnectTimeout(8000);
+  http.setTimeout(timeoutMs);
+  http.addHeader("Authorization", String("Bearer ") + c.token);
+  http.addHeader("Content-Type", "application/json");
+  return true;
+}
+
+static void relayReply(HTTPClient& http, WiFiClientSecure& cl, const NetCfg& c, const char* id, const String& body) {
+  if (!relayBegin(http, cl, c, String("/api/device/result/") + id, 15000)) return;
+  http.POST(body);
+  http.end();
+}
+
+static void relayServeGet(HTTPClient& http, WiFiClientSecure& cl, const NetCfg& c, const String& job, const char* id) {
+  char name[48] = "";
+  jStr(job, "name", name, sizeof(name));
+  int  s   = (int)jNum(job, "store", -1);
+  long off = jNum(job, "off", 0), len = jNum(job, "len", 0);
+  String n(name);
+  char rf[40]; portENTER_CRITICAL(&gMux); strlcpy(rf, recFileName, sizeof(rf)); portEXIT_CRITICAL(&gMux);
+  const char* err = nullptr;
+  if (!safeCsvName(n) || (s != 0 && s != 1) || !storeOk(s)) err = "not found";
+  else if (recState != 0 && recStore == s && n == rf)        err = "file is being recorded";
+  File f;
+  if (!err) { f = storeFS(s).open("/" + n, FILE_READ); if (!f) err = "cannot open file"; }
+  if (err) { relayReply(http, cl, c, id, String("{\"ok\":false,\"err\":\"") + err + "\"}"); return; }
+
+  long total = f.size();
+  if (off < 0 || off > total) off = total;
+  if (len <= 0 || len > total - off) len = total - off;
+  f.seek(off);
+  if (!relayBegin(http, cl, c, String("/api/device/data/") + id + "?size=" + total, 30000)) { f.close(); return; }
+  http.addHeader("Content-Type", "application/octet-stream");
+  int code = len > 0 ? http.sendRequest("POST", &f, (size_t)len) : http.sendRequest("POST", (uint8_t*)nullptr, 0);
+  http.end(); f.close();
+  Serial.printf("RELAY: sent %s [%ld+%ld] → HTTP %d\n", name, off, len, code);
+}
+
+void relayTaskFn(void*) {
+  WiFiClientSecure cl;
+  if (strlen(RELAY_CA_PEM)) cl.setCACert(RELAY_CA_PEM);
+  else { cl.setInsecure(); Serial.println("RELAY: WARNING — TLS certificate NOT verified (set RELAY_CA_PEM in the sketch to fix)."); }
+  HTTPClient http;
+  uint32_t lostSince = 0, backoffMs = 3000;
+  bool wasOk = false;
+  for (;;) {
+    NetCfg c = getNet();
+    if (WiFi.status() != WL_CONNECTED) {
+      if (!lostSince) { lostSince = millis(); Serial.println("NET: WiFi connection lost — waiting for it to return"); }
+      else if (millis() - lostSince > STA_LOST_RESTART_MS) requestWifiModeAndRestart();   // re-run the chain, ends in AP if nothing
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+    lostSince = 0;
+
+    String job; int code = -1;
+    if (relayBegin(http, cl, c, "/api/device/poll", 35000)) {
+      code = http.POST(buildHeartbeat(c));
+      if (code == 200) job = http.getString();
+      http.end();
+    }
+    if (code == 200 || code == 204) {
+      if (!wasOk) { wasOk = true; Serial.println("RELAY: connected to server"); }
+      backoffMs = 3000;
+      if (code == 200) {
+        char id[24] = "", op[8] = "";
+        if (jStr(job, "id", id, sizeof(id)) && jStr(job, "op", op, sizeof(op))) {
+          if (!strcmp(op, "list"))     relayReply(http, cl, c, id, buildFilesJson());
+          else if (!strcmp(op, "get")) relayServeGet(http, cl, c, job, id);
+        }
+      }
+      vTaskDelay(pdMS_TO_TICKS(50));
+    } else {
+      if (wasOk || backoffMs == 3000) Serial.printf("RELAY: server unreachable (%d %s) — retrying\n", code, code < 0 ? HTTPClient::errorToString(code).c_str() : (code == 401 ? "bad token" : ""));
+      wasOk = false;
+      vTaskDelay(pdMS_TO_TICKS(backoffMs));
+      if (backoffMs < 30000) backoffMs += 3000;
+    }
+  }
+}
+
+// ---- Settings endpoints (AP mode only) ------------------------------------
+static String parg(AsyncWebServerRequest* r, const char* k) {
+  return r->hasParam(k, true) ? r->getParam(k, true)->value() : String("");
+}
+
+static void handleNetCfg(AsyncWebServerRequest* r) {
+  NetCfg c = getNet();
+  String j = "{";
+  for (int i = 0; i < 2; i++) {
+    j += String("\"s") + (i + 1) + "\":\"" + jsonEsc(c.ssid[i]) + "\",\"e" + (i + 1) + "\":" + (int)c.en[i] +
+         ",\"k" + (i + 1) + "\":" + (c.key[i][0] ? 1 : 0) + ",";
+  }
+  j += String("\"dev\":\"") + jsonEsc(c.dev) + "\",\"srv\":\"" + jsonEsc(c.server) + "\",\"tok\":" + (c.token[0] ? 1 : 0) +
+       ",\"rel\":" + (int)c.relay + "}";
+  sendJson(r, j);                                          // keys/token are NEVER sent back
+}
+
+static void handleSetNet(AsyncWebServerRequest* r) {
+  NetCfg c = getNet();
+  for (int i = 0; i < 2; i++) {
+    char k[8];
+    snprintf(k, sizeof(k), "s%d", i + 1); String s = parg(r, k); s.trim();
+    if (s.length() > 32) { sendJson(r, "{\"ok\":false,\"err\":\"SSID is limited to 32 characters\"}"); return; }
+    strlcpy(c.ssid[i], s.c_str(), sizeof(c.ssid[i]));
+    snprintf(k, sizeof(k), "k%d", i + 1); String key = parg(r, k);
+    snprintf(k, sizeof(k), "x%d", i + 1); bool forget = parg(r, k) == "1";
+    if (forget) c.key[i][0] = 0;
+    else if (key.length()) {
+      if (key.length() < 8 || key.length() > 64) { sendJson(r, "{\"ok\":false,\"err\":\"WiFi key must be 8\\u201364 characters\"}"); return; }
+      strlcpy(c.key[i], key.c_str(), sizeof(c.key[i]));
+    }
+    snprintf(k, sizeof(k), "e%d", i + 1); c.en[i] = parg(r, k) == "1";
+    if (c.en[i] && !c.ssid[i][0]) { sendJson(r, "{\"ok\":false,\"err\":\"Enabled network needs an SSID\"}"); return; }
+  }
+  String dev = parg(r, "dev"), srv = parg(r, "srv"), tok = parg(r, "tok");
+  String d2; for (size_t i = 0; i < dev.length() && d2.length() < 23; i++) { char ch = dev[i]; if (isalnum((unsigned char)ch) || ch == '-' || ch == '_' || ch == ' ') d2 += ch; }
+  strlcpy(c.dev, d2.length() ? d2.c_str() : "hapticdc", sizeof(c.dev));
+  srv.trim(); while (srv.endsWith("/")) srv.remove(srv.length() - 1);
+  if (srv.length() && (!srv.startsWith("https://") || srv.length() > 95)) { sendJson(r, "{\"ok\":false,\"err\":\"Server URL must start with https://\"}"); return; }
+  strlcpy(c.server, srv.c_str(), sizeof(c.server));
+  if (parg(r, "xt") == "1") c.token[0] = 0;
+  else if (tok.length()) {
+    if (tok.length() > 70) { sendJson(r, "{\"ok\":false,\"err\":\"Token too long\"}"); return; }
+    strlcpy(c.token, tok.c_str(), sizeof(c.token));
+  }
+  c.relay = parg(r, "rel") == "1";
+  if (c.relay && (!c.server[0] || !c.token[0])) { sendJson(r, "{\"ok\":false,\"err\":\"Remote file access needs a server URL and a token\"}"); return; }
+  saveNetCfg(c);
+  sendJson(r, "{\"ok\":true}");
+}
+
+// WiFi mode changes happen in loop() (netStep), never inside the web handlers.
+enum { NT_IDLE = 0, NT_RUN = 1, NT_OK = 2, NT_FAIL = 3 };
+static volatile int  ntState = NT_IDLE;
+static volatile int  ntIdx = 0;
+static uint32_t      ntStart = 0;
+static char          ntMsg[112] = "";
+static volatile bool scanReq = false;
+
+static void handleNetScan(AsyncWebServerRequest* r) {
+  if (arg(r, "go") == "1") { scanReq = true; sendJson(r, "{\"state\":\"scanning\"}"); return; }
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING || scanReq) { sendJson(r, "{\"state\":\"scanning\"}"); return; }
+  if (n < 0) { sendJson(r, "{\"state\":\"idle\",\"nets\":[]}"); return; }
+  String j = "{\"state\":\"done\",\"nets\":[";
+  for (int i = 0; i < n && i < 24; i++) {
+    if (i) j += ",";
+    j += String("{\"s\":\"") + jsonEsc(WiFi.SSID(i)) + "\",\"r\":" + WiFi.RSSI(i) + "}";
+  }
+  j += "]}";
+  WiFi.scanDelete();
+  sendJson(r, j);
+}
+
+static void handleNetTest(AsyncWebServerRequest* r) {
+  int n = arg(r, "n").toInt();
+  NetCfg c = getNet();
+  if ((n != 1 && n != 2) || !c.ssid[n - 1][0]) { sendJson(r, "{\"ok\":false,\"err\":\"Save the SSID first\"}"); return; }
+  if (ntState == NT_RUN) { sendJson(r, "{\"ok\":false,\"err\":\"A test is already running\"}"); return; }
+  strlcpy(ntMsg, "Connecting…", sizeof(ntMsg));
+  ntIdx = n; ntStart = 0; ntState = NT_RUN;
+  sendJson(r, "{\"ok\":true}");
+}
+
+static void handleNetStatus(AsyncWebServerRequest* r) {
+  sendJson(r, String("{\"state\":") + (int)ntState + ",\"msg\":\"" + jsonEsc(ntMsg) + "\"}");
+}
+
+static void netStep() {                                    // called from loop(), AP mode only
+  if (operatingMode != MODE_WIFI) return;
+  if (scanReq) { scanReq = false; WiFi.scanDelete(); WiFi.scanNetworks(true); }
+  if (ntState != NT_RUN) return;
+  if (!ntStart) {
+    NetCfg c = getNet(); int i = ntIdx - 1;
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.begin(c.ssid[i], c.key[i][0] ? c.key[i] : nullptr);
+    ntStart = millis() | 1;
+    return;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    snprintf(ntMsg, sizeof(ntMsg), "Connected — IP %s, signal %d dBm. This network works.", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    ntState = NT_OK;
+    WiFi.disconnect(false); WiFi.mode(WIFI_AP);
+  } else if (millis() - ntStart > 15000) {
+    wl_status_t st = WiFi.status();
+    snprintf(ntMsg, sizeof(ntMsg), "%s", st == WL_NO_SSID_AVAIL ? "Network not found (out of range / wrong name)." :
+                                      st == WL_CONNECT_FAILED ? "Connection refused — check the WiFi key." : "Could not connect in 15 s.");
+    ntState = NT_FAIL;
+    WiFi.disconnect(false); WiFi.mode(WIFI_AP);
+  }
 }
 
 static void startWeb() {
@@ -1113,6 +1483,11 @@ static void startWeb() {
   server.on("/files",       HTTP_GET, handleFiles);
   server.on("/download",    HTTP_GET, handleDownload);
   server.on("/delete",      HTTP_GET, handleDelete);
+  server.on("/netcfg",      HTTP_GET, handleNetCfg);
+  server.on("/setnet",      HTTP_POST, handleSetNet);
+  server.on("/netscan",     HTTP_GET, handleNetScan);
+  server.on("/nettest",     HTTP_GET, handleNetTest);
+  server.on("/netstatus",   HTTP_GET, handleNetStatus);
   server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest* r) { r->send(204); });
   server.onNotFound([](AsyncWebServerRequest* r) { Serial.printf("WEB: 404 %s\n", r->url().c_str()); r->send(404, "text/plain", "Not found"); });
   server.begin();
@@ -1139,31 +1514,44 @@ void setup() {
   recDone   = xSemaphoreCreateBinary();
   recQ      = xQueueCreate(8, sizeof(RecReq));
 
+  pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
   loadConfig();
+  loadNetCfg();
   initRTC();
 
   xTaskCreatePinnedToCore(pzemTaskFn,      "pzem",   4096, nullptr, PZEM_PRIO,   nullptr, 0);
   xTaskCreatePinnedToCore(loggerTaskFn,    "logger", 8192, nullptr, LOGGER_PRIO, nullptr, 0);
 
-  operatingMode = readBootMode();                  // flag auto-clears: every reboot → BT search
-  if (operatingMode == MODE_WIFI) {
-    Serial.println("MODE: WIFI — access point + web UI (Bluetooth off). Reboot to search for the pad again.");
-    startWeb();
-    xTaskCreatePinnedToCore(telemetryTaskFn, "telem", 4096, nullptr, TELEM_PRIO, nullptr, 0);
-  } else {
+  int boot = readBootMode();                       // flag auto-clears: every reboot → BT search
+  if (boot == BOOT_BT) {
+    operatingMode = MODE_BLUETOOTH;
     Serial.println("MODE: BLUETOOTH — searching for the Xbox pad (60 s). Hold sync to pair. No WiFi in this mode.");
     xbox.begin(0, 3);                              // BLE task on core 0 (see XboxBle.h)
     btSearchStart = millis();
+  } else {
+    bool sta = (boot == BOOT_CHAIN) && connectStaChain();   // BOOT_AP skips the chain
+    if (sta) {
+      operatingMode = MODE_STA;
+      Serial.println("MODE: STA — joined WiFi, remote file access only (no web server, no motors, no Bluetooth). Hold BOOT 2 s for AP mode.");
+      xTaskCreatePinnedToCore(relayTaskFn, "relay", 16384, nullptr, 1, nullptr, 0);
+    } else {
+      operatingMode = MODE_WIFI;
+      Serial.println("MODE: AP — access point + web UI (Bluetooth off). Reboot to search for the pad again.");
+      startWeb();
+      xTaskCreatePinnedToCore(telemetryTaskFn, "telem", 4096, nullptr, TELEM_PRIO, nullptr, 0);
+    }
   }
 }
 
 void loop() {
   controlStep();
   statusLedTask();
+  netStep();
+  if (operatingMode != MODE_WIFI && bootBtnLongPress()) requestApModeAndRestart();   // never returns
 
   // 60 s search window — only before the first ever connection
   if (operatingMode == MODE_BLUETOOTH && !everConnected && millis() - btSearchStart >= BT_SEARCH_TIMEOUT_MS)
-    requestWifiModeAndRestart();                   // never returns
+    requestWifiModeAndRestart();                   // → WiFi chain; never returns
 
   if (rebootAtMs && millis() >= rebootAtMs) {
     stopAllMotors();

@@ -1,0 +1,20 @@
+# HapticDC relay + Cloudflare Tunnel.  Usage:  cp .env.example .env  (edit)  &&  docker compose up -d --build
+# Nothing is published on the host: Cloudflare's tunnel reaches the relay over the internal compose network.
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    environment:                       # read from .env (compose interpolation); the tunnel token is NOT passed in
+      - ADMIN_USER
+      - ADMIN_PASS
+      - DEVICES
+      - CHUNK_BYTES
+    expose: ["8000"]
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN}
+    depends_on: [relay]
