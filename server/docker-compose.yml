@@ -1,20 +1,22 @@
-# HapticDC relay + Cloudflare Tunnel.  Usage:  cp .env.example .env  (edit)  &&  docker compose up -d --build
-# Nothing is published on the host: Cloudflare's tunnel reaches the relay over the internal compose network.
+# HapticDC relay.  Usage:  cp .env.example .env  (edit)  &&  docker compose up -d --build
+# Your existing Cloudflare Tunnel points its public hostname at this service:
+#   - cloudflared on the Docker HOST (or another machine):  http://localhost:8000
+#   - cloudflared in another container: join its network (see the commented "networks" block) and use http://hapticdc-relay:8000
 services:
   relay:
     build: .
+    container_name: hapticdc-relay
     restart: unless-stopped
-    environment:                       # read from .env (compose interpolation); the tunnel token is NOT passed in
+    environment:
       - ADMIN_USER
       - ADMIN_PASS
       - DEVICES
       - CHUNK_BYTES
-    expose: ["8000"]
+    ports:
+      - "127.0.0.1:8000:8000"      # loopback only: reachable by the tunnel, not by your LAN
+    # networks: [tunnel]
 
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    restart: unless-stopped
-    command: tunnel --no-autoupdate run
-    environment:
-      - TUNNEL_TOKEN=${TUNNEL_TOKEN}
-    depends_on: [relay]
+# networks:
+#   tunnel:
+#     external: true
+#     name: YOUR_CLOUDFLARED_NETWORK    # `docker network ls` — the network your cloudflared container uses

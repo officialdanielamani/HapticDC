@@ -56,7 +56,7 @@ fetching files, plus live V/A/W and status on the server page.
 ## Remote file access (WiFi client + Docker relay + Cloudflare Tunnel)
 
 ```
-Browser (anywhere) ─HTTPS─► Cloudflare ─tunnel─► relay container (your Celeron)
+Browser (anywhere) ─HTTPS─► Cloudflare ─your existing tunnel─► relay container (your Celeron)
                                                       ▲
 ESP32 (office WiFi) ── outbound HTTPS long-poll ──────┘   files stay on the SD card / flash
 ```
@@ -67,10 +67,11 @@ bytes through to your browser in 2 MiB pieces (HTTP Range supported). Nothing is
 is listed but locked until the recording stops.
 
 **1 — Server** (`server/`)
-1. In Cloudflare Zero Trust → Networks → Tunnels create a tunnel, copy its token; add a *public hostname*
-   (e.g. `files.example.com`) → service `http://relay:8000`.
-2. On the Celeron: `cd server && cp .env.example .env`, edit it (admin password, one token per device from
-   `openssl rand -hex 24`, tunnel token), then `docker compose up -d --build`.
+1. On the Celeron: `cd server && cp .env.example .env`, edit it (admin password, one token per device from
+   `openssl rand -hex 24`), then `docker compose up -d --build`. The relay listens on `127.0.0.1:8000` only.
+2. In your **existing** Cloudflare Tunnel add a public hostname (e.g. `files.example.com`) → service
+   `http://localhost:8000` (cloudflared on the host). If cloudflared runs in a container, join its Docker network
+   (commented `networks` block in `docker-compose.yml`) and use `http://hapticdc-relay:8000` instead.
 3. Open `https://files.example.com`, log in with `ADMIN_USER` / `ADMIN_PASS`. Optionally also put Cloudflare Access in front.
 
 **2 — ESP32** (AP mode page → *Network & remote files*)
