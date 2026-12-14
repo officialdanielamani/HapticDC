@@ -190,6 +190,17 @@ struct HapticCfg { float minVib, maxVib, minA, maxA, minW, maxW; uint8_t src; };
 struct RecordCfg { uint8_t mode; float intervalS, dV, dA, dW; };
 struct MotorCapCfg { float m1, m2, m3; };
 struct Pz { float v, a, p, e; bool online, have; uint32_t seq; };
+// WiFi client + remote-file settings (NVS "net"). Defined up here, ahead of every function, because the
+// Arduino IDE auto-generates function prototypes that need the type to exist already.
+struct NetCfg {
+  char    ssid[2][33];
+  char    key[2][65];
+  uint8_t en[2];
+  char    dev[24];                 // label shown on the server page
+  char    server[96];              // https://files.example.com
+  char    token[72];               // per-device bearer token
+  uint8_t relay;                   // remote file access on/off
+};
 struct Cmd { int8_t m1; int16_t m2, m3; };   // m1: -1/0/+1, m2/m3: -100..100 %
 
 enum FbPattern { FB_NONE, FB_REC_START_OK, FB_REC_START_ERR, FB_REC_STOP_OK, FB_REC_STOP_ERR };
@@ -1122,17 +1133,8 @@ static void handleDelete(AsyncWebServerRequest* r) {
 // your server over HTTPS (long-poll) and answers two read-only requests:
 //   list  → the CSV file list        get <name> <offset> <len> → file bytes
 // Files never leave the SD card / flash unless you ask for them on the server page.
-struct NetCfg {
-  char    ssid[2][33];
-  char    key[2][65];
-  uint8_t en[2];
-  char    dev[24];                 // label shown on the server page
-  char    server[96];              // https://files.example.com
-  char    token[72];               // per-device bearer token
-  uint8_t relay;                   // remote file access on/off
-};
-static NetCfg netCfg;
 
+static NetCfg netCfg;
 static NetCfg getNet() { portENTER_CRITICAL(&gMux); NetCfg c = netCfg; portEXIT_CRITICAL(&gMux); return c; }
 
 static void loadNetCfg() {
@@ -1331,6 +1333,10 @@ void relayTaskFn(void*) {
         if (jStr(job, "id", id, sizeof(id)) && jStr(job, "op", op, sizeof(op))) {
           if (!strcmp(op, "list"))     relayReply(http, cl, c, id, buildFilesJson());
           else if (!strcmp(op, "get")) relayServeGet(http, cl, c, job, id);
+          else if (!strcmp(op, "ap")) {                    // "Reboot into AP mode" button on the server page
+            relayReply(http, cl, c, id, "{\"ok\":true}");
+            requestApModeAndRestart();                     // never returns
+          }
         }
       }
       vTaskDelay(pdMS_TO_TICKS(50));

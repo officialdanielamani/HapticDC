@@ -19,7 +19,7 @@ a.btn:hover,button:hover{border-color:var(--ok);color:var(--ok)}.muted{color:var
 <h1>HapticDC &middot; device files</h1>
 <div id="devs"></div>
 <div class="card" id="filesCard" style="display:none">
-  <div class="dev" style="cursor:default"><b id="fTitle">Files</b><button onclick="loadFiles()">Refresh</button></div>
+  <div class="dev" style="cursor:default"><b id="fTitle">Files</b><span><button onclick="loadFiles()">Refresh</button> <button onclick="rebootAp()" title="Restart the device into its access-point / settings mode">Reboot into AP mode</button></span></div>
   <div id="fBody" class="muted" style="margin-top:10px"></div>
 </div>
 </div>
@@ -43,6 +43,13 @@ function loadDevs(){
         +'<span>up '+Math.round((i.up||0)/60)+' min</span></div>':'')+'</div>';
     });
     $('devs').innerHTML=h||'<div class="card muted">No devices configured.</div>';
+  });
+}
+function rebootAp(){
+  if(!sel||!confirm('Restart '+sel+' into AP / settings mode?\nIt goes offline here and its own WiFi access point appears. To bring it back online, reboot it from its settings page or power-cycle it.')) return;
+  fetch('/api/devices/'+encodeURIComponent(sel)+'/reboot-ap',{method:'POST'}).then(function(r){
+    $('fBody').innerHTML = r.ok ? '<span class="muted">Restarting into AP mode\u2026 the device will show offline.</span>' : '<span class="bad">Failed ('+r.status+').</span>';
+    setTimeout(loadDevs,1500);
   });
 }
 function pick(id){sel=id;loadDevs();loadFiles();}

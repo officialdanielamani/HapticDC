@@ -62,7 +62,7 @@ ESP32 (office WiFi) ── outbound HTTPS long-poll ──────┘   file
 ```
 
 The ESP32 never accepts incoming connections. It polls `POST /api/device/poll` (25 s hold, sends a heartbeat with IP, SSID,
-RSSI, V/A/W, storage); the server answers with a read-only job — `list`, or `get <name> <offset> <length>` — and streams the
+RSSI, V/A/W, storage); the server answers with a job — `list` or `get <name> <offset> <length>` (read-only), or `ap` (the page's *Reboot into AP mode* button: restarts the board into its settings access point) — and streams the
 bytes through to your browser in 2 MiB pieces (HTTP Range supported). Nothing is stored on the server. The file being recorded
 is listed but locked until the recording stops.
 

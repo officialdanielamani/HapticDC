@@ -4,7 +4,7 @@ HapticDC relay server — browse and download CSV files that live on your ESP32 
 The files never leave the device unless you click a download. The ESP32 opens
 an OUTBOUND HTTPS long-poll to this server (nothing listens on its LAN); when
 you open the page or start a download, this server hands the device a small
-read-only job ("list" / "get <name> <offset> <length>") and streams the answer
+job ("list" / "get <name> <offset> <length>" are read-only; "ap" restarts the board into AP/settings mode) and streams the answer
 straight through to your browser. Nothing is stored here.
 
 Environment
@@ -211,6 +211,22 @@ async def api_devices(_: str = Depends(admin)):
 @app.get("/api/devices/{dev_id}/files")
 async def api_files(dev_id: str, _: str = Depends(admin)):
     return JSONResponse(await run_list(get_device(dev_id)))
+
+
+@app.post("/api/devices/{dev_id}/reboot-ap")
+async def api_reboot_ap(dev_id: str, _: str = Depends(admin)):
+    """Ask the device to restart into AP / settings mode (it shows offline here until it is back on WiFi)."""
+    dev = get_device(dev_id)
+    async with dev.lock:
+        job = await submit(dev, Job("ap"))
+        try:
+            res = await asyncio.wait_for(job.result, LIST_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            raise HTTPException(504, "device did not answer")
+        finally:
+            dev.jobs.pop(job.id, None)
+    dev.last_seen = 0.0               # it is restarting: show offline immediately
+    return JSONResponse(res if isinstance(res, dict) else {"ok": True})
 
 
 @app.get("/d/{dev_id}/{store}/{name}")
