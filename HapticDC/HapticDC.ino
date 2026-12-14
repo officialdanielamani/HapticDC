@@ -274,7 +274,7 @@ static int      operatingMode = MODE_BLUETOOTH;
 static bool     everConnected = false;           // once true, never falls back to WiFi
 static uint32_t btSearchStart = 0;
 
-#include "webpage.h"
+#include "webpage_gz.h"   // generated from webpage.h by tools/make_webpage_gz.py (re-run after editing the page)
 
 // ==========================================================================
 // 5. SMALL HELPERS
@@ -1473,9 +1473,12 @@ static void startWeb() {
   ws.onEvent(onWsEvent);
   server.addHandler(&ws);
   server.on("/", HTTP_GET, [](AsyncWebServerRequest* r) {
-    Serial.printf("WEB: GET / from %s\n", r->client()->remoteIP().toString().c_str());
-    AsyncWebServerResponse* res = r->beginResponse(200, "text/html", PAGE_HTML);   // PROGMEM is memory-mapped on S3
+    uint32_t t0 = millis();
+    Serial.printf("WEB: GET / from %s (heap %u KB free)\n", r->client()->remoteIP().toString().c_str(), (unsigned)(ESP.getFreeHeap() / 1024));
+    AsyncWebServerResponse* res = r->beginResponse(200, "text/html", PAGE_GZ, PAGE_GZ_LEN);   // gzip, streamed from flash, no heap copy
+    res->addHeader("Content-Encoding", "gzip");
     res->addHeader("Cache-Control", "no-cache");
+    r->onDisconnect([t0]() { Serial.printf("WEB: / transfer finished after %u ms\n", (unsigned)(millis() - t0)); });
     r->send(res);
   });
   server.on("/status",      HTTP_GET, handleStatus);

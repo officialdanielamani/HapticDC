@@ -2,7 +2,8 @@
 
 Xbox-controller haptic motor control + PZEM-017 data logger, rewritten for the
 **ESP32-S3 N16R8** (GOOUUU ESP32-S3-CAM board, camera unused).
-Sketch folder: [`HapticDC/`](HapticDC/) — `HapticDC.ino`, `XboxBle.h`, `webpage.h`, `partitions.csv`.
+Sketch folder: [`HapticDC/`](HapticDC/) — `HapticDC.ino`, `XboxBle.h`, `webpage.h` (page source), `webpage_gz.h` (generated, what the board serves), `partitions.csv`.
+**After editing `webpage.h`, run `python3 tools/make_webpage_gz.py`** to regenerate `webpage_gz.h`.
 Remote-file relay server (Docker): [`server/`](server/).
 
 > **Status:** written against the ESP32 Arduino core 3.x / NimBLE-Arduino 2.x / ESPAsyncWebServer APIs and
