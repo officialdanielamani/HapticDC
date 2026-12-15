@@ -333,7 +333,7 @@ const char PAGE_HTML[] PROGMEM = R"HTMLPAGE(
       <div class="msg" id="netmsg"></div>
     </div>
     <div class="msg" id="nettest"></div>
-    <div class="sub">Changes apply after a reboot (Reboot below). &ldquo;Test&rdquo; briefly joins that network; if this page
+    <div class="sub">Changes apply after a reboot &mdash; use <b>Reboot &amp; join WiFi</b> below to test straight away (a plain Reboot searches for the Xbox pad for 1 minute first). &ldquo;Test&rdquo; briefly joins that network; if this page
       drops during a test, reconnect to the access point &mdash; the result is shown here.</div>
   </div>
 
@@ -345,6 +345,7 @@ const char PAGE_HTML[] PROGMEM = R"HTMLPAGE(
     </div>
     <div class="topbtns">
       <button class="primary" onclick="syncTime()">Sync time</button>
+      <button onclick="rebootWifi()" title="Restart now and join your saved WiFi (skips the Xbox pad search)">Reboot &amp; join WiFi</button>
       <button class="ghost-danger" onclick="reboot()">Reboot</button>
     </div>
   </div>
@@ -632,6 +633,11 @@ function syncTime(){
   var epoch = Math.floor(d.getTime() / 1000) - d.getTimezoneOffset() * 60;   /* wall-clock into the DS3231 */
   fetch('/synctime?epoch=' + epoch).then(function(r){ return r.json(); })
     .then(function(j){ alert(j.ok ? 'RTC synced: ' + j.time : 'Sync failed: ' + j.err); });
+}
+function rebootWifi(){
+  if(!confirm('Restart now and try your saved WiFi networks (SSID-1, then SSID-2)? This access point goes away while it connects (about 30 s). If neither connects, the access point comes back.')) return;
+  fetch('/reboot?wifi=1');
+  document.body.innerHTML = '<div style="padding:40px;text-align:center;font-family:sans-serif">Restarting and joining your WiFi&hellip; check the server page in about 30 s. If it does not appear, the <b>XboxHapticLogger</b> access point comes back and you can reload this page.</div>';
 }
 function reboot(){
   if(!confirm('Reboot the ESP32? WiFi turns off while it searches for the Xbox controller for 1 minute. If none is found it tries your saved WiFi networks, then comes back as this access point.')) return;
