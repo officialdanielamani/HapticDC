@@ -1134,10 +1134,9 @@ static void handleDelete(AsyncWebServerRequest* r) {
 // ==========================================================================
 // 14b. NETWORK — WiFi-client chain (SSID-1 → SSID-2), settings, remote-file relay
 // ==========================================================================
-// STA mode is a FILE-RETRIEVAL mode only: no web server is started (nothing
-// listens on your LAN), no motor control, no Bluetooth. The board dials OUT to
-// your server over HTTPS (long-poll) and answers two read-only requests:
-//   list  → the CSV file list        get <name> <offset> <len> → file bytes
+// STA mode serves the same password-protected web UI on your LAN (Bluetooth off). Separately, the
+// optional relay dials OUT to your server over HTTPS (long-poll) and answers read-only requests:
+//   list  → the CSV file list        get <name> <offset> <len> → file bytes        ap → restart into AP mode
 // Files never leave the SD card / flash unless you ask for them on the server page.
 
 static NetCfg netCfg;
