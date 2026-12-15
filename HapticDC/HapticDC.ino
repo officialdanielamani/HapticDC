@@ -158,7 +158,7 @@ const uint32_t TELEMETRY_MS           = 200;
 // ---- Network (WiFi client + remote file access) ------------------------------
 #define BOOT_BTN_PIN                0             // board BOOT button (strapping pin: press only AFTER boot)
 const uint32_t BOOT_BTN_HOLD_MS      = 2000;      // hold → restart into AP / settings mode
-const uint32_t WIFI_CONNECT_TIMEOUT_MS = 12000;   // per SSID
+const uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;   // per SSID (same window the Test button uses)
 const uint32_t STA_LOST_RESTART_MS   = 180000;    // WiFi gone this long → re-run the boot chain
 // TLS to your server. Leave empty = encrypted but the server certificate is NOT verified
 // (a man-in-the-middle could read the token). To verify, paste the ROOT CA PEM of your
@@ -1212,7 +1212,7 @@ static const char* wlText(int st) {
 
 // Tries SSID-1 then SSID-2. Blocking, runs once from setup(). Returns true when connected.
 // The scan is informational only: a scan right after boot can miss networks, and the
-// connection attempt itself is what decides (2 tries of 7 s per network).
+// connection attempt itself is what decides (one attempt, 15 s per network).
 static bool connectStaChain() {
   NetCfg c = getNet();
   bool any = false;
@@ -1235,20 +1235,17 @@ static bool connectStaChain() {
     for (int k = 0; k < n && !seen; k++) if (WiFi.SSID(k) == c.ssid[i]) { seen = true; rssi = WiFi.RSSI(k); }
     if (seen) Serial.printf("NET: SSID-%d \"%s\" visible (%d dBm)\n", i + 1, c.ssid[i], rssi);
     else      Serial.printf("NET: SSID-%d \"%s\" not seen in the scan — trying anyway\n", i + 1, c.ssid[i]);
-    for (int attempt = 1; attempt <= 2; attempt++) {
-      Serial.printf("NET: connecting to SSID-%d \"%s\" (try %d)…\n", i + 1, c.ssid[i], attempt);
-      WiFi.disconnect(false, false);
-      WiFi.begin(c.ssid[i], c.key[i][0] ? c.key[i] : nullptr);
-      uint32_t t0 = millis();
-      while (millis() - t0 < WIFI_CONNECT_TIMEOUT_MS / 2) {
-        if (WiFi.status() == WL_CONNECTED) {
-          bootNote("connected to SSID-%d \"%s\", IP %s, %d dBm", i + 1, c.ssid[i], WiFi.localIP().toString().c_str(), WiFi.RSSI());
-          WiFi.scanDelete();
-          return true;
-        }
-        if (bootBtnLongPress()) { bootNote("BOOT button held → AP mode"); WiFi.disconnect(true); WiFi.scanDelete(); return false; }
-        delay(100);
+    Serial.printf("NET: connecting to SSID-%d \"%s\" (up to %u s)…\n", i + 1, c.ssid[i], (unsigned)(WIFI_CONNECT_TIMEOUT_MS / 1000));
+    WiFi.begin(c.ssid[i], c.key[i][0] ? c.key[i] : nullptr);      // ONE attempt, left alone: a retry would restart a slow handshake
+    uint32_t t0 = millis();
+    while (millis() - t0 < WIFI_CONNECT_TIMEOUT_MS) {
+      if (WiFi.status() == WL_CONNECTED) {
+        bootNote("connected to SSID-%d \"%s\" in %u ms, IP %s, %d dBm", i + 1, c.ssid[i], (unsigned)(millis() - t0), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+        WiFi.scanDelete();
+        return true;
       }
+      if (bootBtnLongPress()) { bootNote("BOOT button held → AP mode"); WiFi.disconnect(true); WiFi.scanDelete(); return false; }
+      delay(100);
     }
     int st = (int)WiFi.status();
     bootNote("SSID-%d \"%s\" failed: %s%s", i + 1, c.ssid[i], wlText(st), seen ? "" : " (not in scan)");
