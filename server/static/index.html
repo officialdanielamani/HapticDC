@@ -12,6 +12,7 @@
 .pill.on{color:#0b5c0b;background:#eef7ee;border-color:#a9d3a9}.pill.off{color:var(--bad);background:#fbeceb;border-color:#e3a9a3}
 .meta{font:12px var(--mono);color:var(--muted);margin-top:6px;display:flex;gap:14px;flex-wrap:wrap}
 table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);font-size:14px}
+th.s{cursor:pointer;user-select:none}.bar{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px}.bar select{width:auto}
 th{font-size:11px;text-transform:uppercase;letter-spacing:.8px;color:var(--muted)}td.n{font-family:var(--mono)}
 a.btn,button{font:inherit;font-size:13px;padding:5px 12px;border-radius:7px;border:1px solid var(--line);background:#fff;color:var(--ink);cursor:pointer;text-decoration:none}
 a.btn:hover,button:hover{border-color:var(--ok);color:var(--ok)}.live{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.live div{border:1px solid var(--line);border-radius:8px;padding:8px;text-align:center}.live b{display:block;font:600 22px var(--mono)}.live span{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px}.live canvas{width:100%;height:34px;display:block;margin-top:4px}
@@ -135,19 +136,110 @@ function saveAuto(){$('aMsg').textContent='Saving\u2026';
 function saveSsid(){$('sMsg').textContent='Saving\u2026';
   jpost('/ssid2',{en:$('sEn').checked,ssid:$('sName').value,key:$('sKey').value,forget:$('sForget').checked})
   .then(function(){$('sMsg').textContent='Saved \u2014 applies after reboot.';$('sKey').value='';loadCfg();}).catch(function(e){$('sMsg').innerHTML='<span class="bad">'+esc(e.message)+'</span>';});}
+var FL=[],sortK='n',sortD=-1,page=0,psize=10,chosen={},zipBusy=false;
+function fkey(f){return f.d+'/'+f.n;}
 function loadFiles(){
   if(!sel)return; $('filesCard').style.display='block'; $('fTitle').textContent='Files on '+sel; $('fBody').textContent='Asking the device…';
   fetch('/api/devices/'+encodeURIComponent(sel)+'/files').then(function(r){if(!r.ok)throw new Error(r.status===503?'Device is offline.':r.status===504?'Device did not answer.':'Error '+r.status);return r.json();})
-  .then(function(fs){
-    if(!fs.length){$('fBody').textContent='No CSV files on the device.';return;}
-    fs.sort(function(a,b){return a.n<b.n?1:-1;});
-    var h='<table><tr><th>File</th><th>Size</th><th>Storage</th><th></th></tr>';
-    fs.forEach(function(f){
-      h+='<tr><td class="n">'+esc(f.n)+'</td><td>'+fmtB(f.s)+'</td><td>'+(f.d===0?'SD':'Flash')+'</td><td>'
-        +(f.r?'<span class="muted">recording…</span>':'<a class="btn" href="/d/'+encodeURIComponent(sel)+'/'+f.d+'/'+encodeURIComponent(f.n)+'">Download</a>')+'</td></tr>';
-    });
-    $('fBody').innerHTML=h+'</table>';
-  }).catch(function(e){$('fBody').innerHTML='<span class="bad">'+esc(e.message)+'</span>';});
+  .then(function(fs){FL=fs;chosen={};page=0;renderFiles();}).catch(function(e){$('fBody').innerHTML='<span class="bad">'+esc(e.message)+'</span>';});
 }
+function sortBy(k){if(sortK===k)sortD=-sortD;else{sortK=k;sortD=k==='n'?-1:1;}page=0;renderFiles();}
+function setPage(p){page=p;renderFiles();}
+function setSize(n){psize=n;page=0;renderFiles();}
+function sorted(){
+  return FL.slice().sort(function(a,b){var x=sortK==='n'?a.n:sortK==='s'?a.s:a.d,y=sortK==='n'?b.n:sortK==='s'?b.s:b.d;
+    return (x<y?-1:x>y?1:(a.n<b.n?-1:1))*sortD;});
+}
+function toggle(i,on){var f=sorted()[i];if(on)chosen[fkey(f)]=f;else delete chosen[fkey(f)];renderFiles();}
+function toggleAll(on){var all=sorted().slice(page*psize,page*psize+psize);all.forEach(function(f){if(f.r)return;if(on)chosen[fkey(f)]=f;else delete chosen[fkey(f)];});renderFiles();}
+function renderFiles(){
+  if(!FL.length){$('fBody').textContent='No CSV files on the device.';return;}
+  var all=sorted(),pages=Math.max(1,Math.ceil(all.length/psize));if(page>=pages)page=pages-1;
+  var rows=all.slice(page*psize,page*psize+psize),nsel=Object.keys(chosen).length;
+  var arrow=function(k){return sortK===k?(sortD>0?' ▲':' ▼'):'';};
+  var allOn=rows.length&&rows.every(function(f){return f.r||chosen[fkey(f)];});
+  var h='<div class="bar"><span>Show <select onchange="setSize(+this.value)">'+[5,10,25].map(function(n){return '<option'+(n===psize?' selected':'')+'>'+n+'</option>';}).join('')+'</select> per page &middot; '+all.length+' files</span>'
+   +'<span><button id="zipBtn" onclick="zipSel()"'+(nsel&&!zipBusy?'':' disabled')+'>Download selected as ZIP'+(nsel?' ('+nsel+')':'')+'</button></span></div>'
+   +'<div id="zipSt" class="muted"></div>'
+   +'<table><tr><th style="width:26px"><input type="checkbox" '+(allOn?'checked ':'')+'onchange="toggleAll(this.checked)" title="Select this page"></th>'
+   +'<th class="s" onclick="sortBy(\'n\')">File'+arrow('n')+'</th><th class="s" onclick="sortBy(\'s\')">Size'+arrow('s')+'</th><th class="s" onclick="sortBy(\'d\')">Storage'+arrow('d')+'</th><th></th></tr>';
+  rows.forEach(function(f,j){
+    var i=page*psize+j;
+    h+='<tr><td><input type="checkbox"'+(f.r?' disabled':'')+(chosen[fkey(f)]?' checked':'')+' onchange="toggle('+i+',this.checked)"></td><td class="n">'+esc(f.n)+'</td><td>'+fmtB(f.s)+'</td><td>'+(f.d===0?'SD':'Flash')+'</td><td>'
+      +(f.r?'<span class="muted">recording…</span>':'<a class="btn" href="/d/'+encodeURIComponent(sel)+'/'+f.d+'/'+encodeURIComponent(f.n)+'">Download</a>')+'</td></tr>';
+  });
+  h+='</table><div class="bar" style="margin-top:10px"><span class="muted">Page '+(page+1)+' of '+pages+'</span><span>'
+   +'<button onclick="setPage(0)"'+(page?'':' disabled')+'>«</button> <button onclick="setPage('+(page-1)+')"'+(page?'':' disabled')+'>Prev</button> '
+   +'<button onclick="setPage('+(page+1)+')"'+(page<pages-1?'':' disabled')+'>Next</button> <button onclick="setPage('+(pages-1)+')"'+(page<pages-1?'':' disabled')+'>»</button></span></div>';
+  $('fBody').innerHTML=h;
+}
+/* ---- ZIP of selected files, built in the browser. Each file is fetched once (resumable) and kept in the
+   browser's Cache Storage, so a flaky connection can retry / resume and a second ZIP reuses it. Entries expire after 6 h. ---- */
+var CACHE='hapticdc-files',TTL=6*3600*1000;
+function purgeCache(){if(!window.caches)return;caches.open(CACHE).then(function(c){c.keys().then(function(ks){ks.forEach(function(k){c.match(k).then(function(r){
+  var t=r&&+r.headers.get('x-cached-at');if(!t||Date.now()-t>TTL)c.delete(k);});});});});}
+function setSt(t){var e=$('zipSt');if(e)e.textContent=t;}
+function fetchFile(f,idx,total){
+  var url='/d/'+encodeURIComponent(sel)+'/'+f.d+'/'+encodeURIComponent(f.n),ck=url+'?size='+f.s;
+  var open=window.caches?caches.open(CACHE):Promise.resolve(null);
+  return open.then(function(c){
+    return (c?c.match(ck):Promise.resolve(null)).then(function(hit){
+      if(hit)return hit.blob();
+      var parts=[],got=0,tries=0;
+      function step(){
+        var hd=got?{Range:'bytes='+got+'-'}:{};
+        return fetch(url,{headers:hd}).then(function(r){
+          if(!(r.status===200||r.status===206))throw new Error('HTTP '+r.status);
+          if(r.status===200&&got){parts=[];got=0;}
+          var rd=r.body.getReader();
+          function pump(){return rd.read().then(function(x){
+            if(x.done)return;parts.push(x.value);got+=x.value.length;
+            setSt('File '+idx+' of '+total+': '+f.n+' — '+fmtB(got)+' / '+fmtB(f.s));return pump();});}
+          return pump();
+        }).then(function(){if(got<f.s)throw new Error('short');}).catch(function(e){
+          if(++tries>6)throw e;setSt('Connection problem on '+f.n+', resuming from '+fmtB(got)+' (try '+tries+')…');
+          return new Promise(function(ok){setTimeout(ok,Math.min(8000,1000*tries));}).then(step);});
+      }
+      return step().then(function(){
+        var blob=new Blob(parts,{type:'text/csv'});
+        if(c)c.put(ck,new Response(blob,{headers:{'x-cached-at':String(Date.now())}})).catch(function(){});
+        return blob;});
+    });
+  });
+}
+var CRCT=(function(){var t=[],c,n,k;for(n=0;n<256;n++){c=n;for(k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
+function crcBlob(b){var crc=0xFFFFFFFF,pos=0,CH=4<<20;
+  function nx(){if(pos>=b.size)return Promise.resolve((crc^0xFFFFFFFF)>>>0);
+    return b.slice(pos,pos+CH).arrayBuffer().then(function(ab){var u=new Uint8Array(ab);for(var i=0;i<u.length;i++)crc=CRCT[(crc^u[i])&255]^(crc>>>8);pos+=CH;return nx();});}
+  return nx();}
+function buildZip(items){ // items: [{name, blob}] — stored (no compression), CSV is small enough
+  var enc=new TextEncoder(),parts=[],cd=[],off=0,d=new Date();
+  var dt=((d.getFullYear()-1980)<<9|(d.getMonth()+1)<<5|d.getDate())&0xFFFF,tm=(d.getHours()<<11|d.getMinutes()<<5|(d.getSeconds()>>1))&0xFFFF;
+  function seq(i){if(i>=items.length)return Promise.resolve();
+    var it=items[i],nm=enc.encode(it.name);
+    return crcBlob(it.blob).then(function(crc){
+      var lh=new DataView(new ArrayBuffer(30));lh.setUint32(0,0x04034b50,true);lh.setUint16(4,20,true);lh.setUint16(6,0x0800,true);lh.setUint16(8,0,true);
+      lh.setUint16(10,tm,true);lh.setUint16(12,dt,true);lh.setUint32(14,crc,true);lh.setUint32(18,it.blob.size,true);lh.setUint32(22,it.blob.size,true);lh.setUint16(26,nm.length,true);lh.setUint16(28,0,true);
+      parts.push(lh.buffer,nm,it.blob);
+      var ch=new DataView(new ArrayBuffer(46));ch.setUint32(0,0x02014b50,true);ch.setUint16(4,20,true);ch.setUint16(6,20,true);ch.setUint16(8,0x0800,true);ch.setUint16(10,0,true);
+      ch.setUint16(12,tm,true);ch.setUint16(14,dt,true);ch.setUint32(16,crc,true);ch.setUint32(20,it.blob.size,true);ch.setUint32(24,it.blob.size,true);ch.setUint16(28,nm.length,true);ch.setUint32(42,off,true);
+      cd.push(ch.buffer,nm);off+=30+nm.length+it.blob.size;return seq(i+1);});}
+  return seq(0).then(function(){
+    var cds=0;cd.forEach(function(x){cds+=x.byteLength!==undefined?x.byteLength:x.length;});
+    var e=new DataView(new ArrayBuffer(22));e.setUint32(0,0x06054b50,true);e.setUint16(8,items.length,true);e.setUint16(10,items.length,true);e.setUint32(12,cds,true);e.setUint32(16,off,true);
+    return new Blob(parts.concat(cd,[e.buffer]),{type:'application/zip'});});
+}
+function zipSel(){
+  var list=Object.keys(chosen).map(function(k){return chosen[k];}).sort(function(a,b){return a.n<b.n?-1:1;});
+  if(!list.length||zipBusy)return;zipBusy=true;$('zipBtn').disabled=true;
+  var out=[],i=0,dev=sel;
+  function next(){if(i>=list.length)return;var f=list[i++];
+    return fetchFile(f,i,list.length).then(function(b){out.push({name:(f.d===0?'':'flash_')+f.n,blob:b});return next();});}
+  Promise.resolve(next()).then(function(){setSt('Building ZIP…');return buildZip(out);}).then(function(z){
+    var a=document.createElement('a');a.href=URL.createObjectURL(z);a.download=dev+'-'+list.length+'-files.zip';document.body.appendChild(a);a.click();
+    setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},60000);setSt('Done — '+list.length+' files, '+fmtB(z.size)+'. Files stay cached in this browser for 6 h.');
+  }).catch(function(e){setSt('Failed: '+e.message+' — press the button again; already fetched files are kept.');}).then(function(){zipBusy=false;var b=$('zipBtn');if(b)b.disabled=!Object.keys(chosen).length;});
+}
+purgeCache();
 loadDevs(); setInterval(loadDevs,10000);
 </script></body></html>
