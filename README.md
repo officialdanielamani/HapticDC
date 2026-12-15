@@ -79,7 +79,10 @@ is listed but locked until the recording stops.
 - *Live values* — V, A, W and haptic % with sparklines. While the page is open the relay switches the device to ~1 s polling (back to the 25 s hold a few seconds after you close it).
 - *Recording trigger* — trigger option (fixed interval / on value change), interval, trigger voltage / ampere / watt; *Load current* reads them from the board, *Save trigger* writes and stores them in its flash.
 - *SSID-2 (backup WiFi)* — enable, name and write-only key (blank keeps the stored key). Sent over the tunnel hex-encoded, never logged or stored on the server; applies after the board's next reboot.
-Extra job ops: `getcfg`, `setrec`, `setssid2`.
+- *Auto-record* — see below.
+Extra job ops: `getcfg`, `setrec`, `setauto`, `setssid2`.
+
+**Auto-record (Bluetooth mode only).** Set on the AP / LAN page (*Recording* card) or on the server page. When enabled, the CSV starts by itself once the PZEM current is ≥ *start A* and stops once it has been ≤ *stop A* for more than *stop delay* seconds (any rise above the stop level restarts that timer, so pauses between motor runs stay in one file). The last *pre-record* seconds (0–10, default 5) before the trigger are written at the start of the file. The pad's A / B buttons still work; after a manual stop, auto-record waits until the current falls to the stop level before it can start again. The pad gives the normal start / stop rumble. Example: start 0.5 A, stop 0.5 A, delay 30 s, pre-record 5 s. Defaults: off.
 
 **1 — Server** (`server/`)
 1. On the Celeron: `cd server && cp .env.example .env`, edit it (admin password, one token per device from

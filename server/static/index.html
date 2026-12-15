@@ -46,6 +46,16 @@ label.f{display:block;font-size:13px;margin:8px 0 3px;color:var(--muted)}input[t
   </div>
   <p style="margin:12px 0 0"><button onclick="saveRec()">Save trigger</button> <span id="rMsg" class="muted"></span></p>
   <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+  <b>Auto-record</b> <span class="muted">(Bluetooth mode only)</span>
+  <label class="f"><input type="checkbox" id="aEn"> Enabled &mdash; start / stop by current, no A / B press needed</label>
+  <div class="row">
+    <div><label class="f">Start when A &ge;</label><input type="number" id="aSa" step="0.05" min="0.01"></div>
+    <div><label class="f">Stop when A &le;</label><input type="number" id="aSo" step="0.05" min="0"></div>
+    <div><label class="f">&hellip; for more than (s)</label><input type="number" id="aSt" step="1" min="1" max="3600"></div>
+    <div><label class="f">Pre-record (s, 0&ndash;10)</label><input type="number" id="aPre" step="0.5" min="0" max="10"></div>
+  </div>
+  <p style="margin:12px 0 0"><button onclick="saveAuto()">Save auto-record</button> <span id="aMsg" class="muted"></span></p>
+  <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
   <b>SSID-2 (backup WiFi)</b>
   <label class="f"><input type="checkbox" id="sEn"> Enabled</label>
   <div class="row">
@@ -111,6 +121,7 @@ function loadCfg(){
   if(!sel)return;$('rMsg').textContent='Loading…';
   fetch('/api/devices/'+encodeURIComponent(sel)+'/config').then(function(r){if(!r.ok)throw new Error(r.status===503?'Device is offline.':'Error '+r.status);return r.json();}).then(function(c){
     var r=c.rec||{},n=c.net||{};$('rMode').value=r.mode;$('rIv').value=r.interval;$('rDv').value=r.dv;$('rDa').value=r.da;$('rDw').value=r.dw;
+    var a=c.auto||{};$('aEn').checked=!!a.en;$('aSa').value=a.sa;$('aSo').value=a.so;$('aSt').value=a.st;$('aPre').value=a.pre;
     $('sEn').checked=!!n.e2;$('sName').value=n.s2||'';$('sKey').value='';$('sForget').checked=false;
     $('sKey').placeholder=n.k2?'(key stored)':'(no key stored)';$('rMsg').textContent='';
   }).catch(function(e){$('rMsg').innerHTML='<span class="bad">'+esc(e.message)+'</span>';});
@@ -118,6 +129,9 @@ function loadCfg(){
 function saveRec(){$('rMsg').textContent='Saving…';
   jpost('/rec',{mode:+$('rMode').value,interval:+$('rIv').value,dv:+$('rDv').value,da:+$('rDa').value,dw:+$('rDw').value})
   .then(function(){$('rMsg').textContent='Saved.';}).catch(function(e){$('rMsg').innerHTML='<span class="bad">'+esc(e.message)+'</span>';});}
+function saveAuto(){$('aMsg').textContent='Saving\u2026';
+  jpost('/auto',{en:$('aEn').checked,sa:+$('aSa').value,so:+$('aSo').value,st:+$('aSt').value,pre:+$('aPre').value})
+  .then(function(){$('aMsg').textContent='Saved.';}).catch(function(e){$('aMsg').innerHTML='<span class="bad">'+esc(e.message)+'</span>';});}
 function saveSsid(){$('sMsg').textContent='Saving\u2026';
   jpost('/ssid2',{en:$('sEn').checked,ssid:$('sName').value,key:$('sKey').value,forget:$('sForget').checked})
   .then(function(){$('sMsg').textContent='Saved \u2014 applies after reboot.';$('sKey').value='';loadCfg();}).catch(function(e){$('sMsg').innerHTML='<span class="bad">'+esc(e.message)+'</span>';});}

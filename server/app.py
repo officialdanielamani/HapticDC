@@ -276,6 +276,18 @@ async def api_set_rec(dev_id: str, request: Request, _: str = Depends(admin)):
     return JSONResponse(await run_job(get_device(dev_id), "setrec", mode=mode, interval=iv, dv=dv, da=da, dw=dw))
 
 
+@app.post("/api/devices/{dev_id}/auto")
+async def api_set_auto(dev_id: str, request: Request, _: str = Depends(admin)):
+    """Auto-record (Bluetooth mode): start when A >= sa, stop after A <= so for st seconds, keep pre seconds before the start."""
+    b = await request.json()
+    en = 1 if b.get("en") else 0
+    sa = _num(b.get("sa"), 0.01, 100, "Start ampere")
+    so = _num(b.get("so"), 0, 100, "Stop ampere")
+    st = _num(b.get("st"), 1, 3600, "Stop delay")
+    pre = _num(b.get("pre"), 0, 10, "Pre-record")
+    return JSONResponse(await run_job(get_device(dev_id), "setauto", en=en, sa=sa, so=so, st=st, pre=pre))
+
+
 @app.post("/api/devices/{dev_id}/ssid2")
 async def api_set_ssid2(dev_id: str, request: Request, _: str = Depends(admin)):
     """Enable / rename SSID-2 (backup WiFi). The key is write-only: empty keeps the stored one; forget=true clears it.

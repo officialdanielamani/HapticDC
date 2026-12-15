@@ -192,6 +192,8 @@ const int PZEM_PRIO = 3, LOGGER_PRIO = 2, TELEM_PRIO = 2;
 // ==========================================================================
 struct HapticCfg { float minVib, maxVib, minA, maxA, minW, maxW; uint8_t src; };
 struct RecordCfg { uint8_t mode; float intervalS, dV, dA, dW; };
+// Auto-record (Bluetooth mode): start when A >= startA, stop after A <= stopA for stopS seconds; preS seconds of history are kept.
+struct AutoRecCfg { uint8_t en; float startA, stopA, stopS, preS; };
 struct MotorCapCfg { float m1, m2, m3; };
 struct Pz { float v, a, p, e; bool online, have; uint32_t seq; };
 // WiFi client + remote-file settings (NVS "net"). Defined up here, ahead of every function, because the
@@ -229,6 +231,7 @@ bool rtcAvailable = false, rtcLostPower = false;
 // Persistent config (copy under gMux)
 HapticCfg   hapticCfg = { 20.0f, 100.0f, 5.0f, 15.0f, 30.0f, 120.0f, 0 };
 RecordCfg   recordCfg = { 0, 1.0f, 0.5f, 0.10f, 1.0f };
+AutoRecCfg  autoCfg   = { 0, 0.5f, 0.5f, 30.0f, 5.0f };
 MotorCapCfg motorCap  = { 98.0f, 95.0f, 95.0f };
 
 // Live PZEM snapshot
@@ -287,6 +290,7 @@ static uint32_t btSearchStart = 0;
 static Pz pzGet()               { portENTER_CRITICAL(&gMux); Pz c = pz; portEXIT_CRITICAL(&gMux); return c; }
 static HapticCfg getHaptic()    { portENTER_CRITICAL(&gMux); HapticCfg c = hapticCfg; portEXIT_CRITICAL(&gMux); return c; }
 static RecordCfg getRecordCfg() { portENTER_CRITICAL(&gMux); RecordCfg c = recordCfg; portEXIT_CRITICAL(&gMux); return c; }
+static AutoRecCfg getAuto()    { portENTER_CRITICAL(&gMux); AutoRecCfg c = autoCfg; portEXIT_CRITICAL(&gMux); return c; }
 static MotorCapCfg getCap()     { portENTER_CRITICAL(&gMux); MotorCapCfg c = motorCap; portEXIT_CRITICAL(&gMux); return c; }
 
 static void setRecErr(const char* s) {
@@ -312,6 +316,11 @@ void loadConfig() {
   recordCfg.dV        = prefs.getFloat("rdv",  recordCfg.dV);
   recordCfg.dA        = prefs.getFloat("rda",  recordCfg.dA);
   recordCfg.dW        = prefs.getFloat("rdw",  recordCfg.dW);
+  autoCfg.en     = prefs.getUChar("aren", autoCfg.en);
+  autoCfg.startA = prefs.getFloat("arsa", autoCfg.startA);
+  autoCfg.stopA  = prefs.getFloat("arso", autoCfg.stopA);
+  autoCfg.stopS  = prefs.getFloat("arst", autoCfg.stopS);
+  autoCfg.preS   = prefs.getFloat("arpre", autoCfg.preS);
   motorCap.m1 = prefs.getFloat("capm1", motorCap.m1);
   motorCap.m2 = prefs.getFloat("capm2", motorCap.m2);
   motorCap.m3 = prefs.getFloat("capm3", motorCap.m3);
@@ -337,6 +346,23 @@ void saveRecordCfg() {
   prefs.putUChar("rmode", c.mode); prefs.putFloat("rint", c.intervalS);
   prefs.putFloat("rdv", c.dV); prefs.putFloat("rda", c.dA); prefs.putFloat("rdw", c.dW);
   prefs.end();
+}
+void saveAutoCfg() {
+  AutoRecCfg c = getAuto();
+  prefs.begin("cfg", false);
+  prefs.putUChar("aren", c.en); prefs.putFloat("arsa", c.startA); prefs.putFloat("arso", c.stopA);
+  prefs.putFloat("arst", c.stopS); prefs.putFloat("arpre", c.preS);
+  prefs.end();
+}
+// Validate + store auto-record settings; returns an error text or nullptr.
+static const char* setAutoCfg(int en, float sa, float so, float st, float pre) {
+  if (en != 0 && en != 1) return "Enable must be 0 or 1";
+  if (!(sa >= 0.01f && sa <= 100.0f) || !(so >= 0.0f && so <= 100.0f)) return "Start/stop ampere must be 0.01-100 A";
+  if (!(st >= 1.0f && st <= 3600.0f)) return "Stop delay must be 1-3600 s";
+  if (!(pre >= 0.0f && pre <= 10.0f)) return "Pre-record must be 0-10 s";
+  portENTER_CRITICAL(&gMux); autoCfg = { (uint8_t)en, sa, so, st, pre }; portEXIT_CRITICAL(&gMux);
+  saveAutoCfg();
+  return nullptr;
 }
 void saveMotorCap() {
   MotorCapCfg c = getCap();
@@ -536,6 +562,15 @@ static Pz       lastLogged = {};
 static bool     haveLogged = false;
 static uint32_t lastSeqSeen = 0;
 static uint32_t lastSpaceChk = 0;
+struct PreRow { struct tm t; int ms; Pz s; float hp, m1, m2, m3; uint32_t atMs; };
+#define PRE_N 128
+static PreRow* preBuf = nullptr;                          // PSRAM ring, ~10 s at 10 Hz
+static int     preHead = 0, preCount = 0;
+static uint32_t preSeq = 0;
+static bool    autoStarted = false;                       // current recording was started by auto-record
+static bool    autoArmed = true;                          // after a stop, current must fall to the stop level before re-arming
+static uint32_t autoLowSince = 0, autoRetryMs = 0;
+
 
 static void refreshUsage() {
   if (flashMounted) { storUsed[ST_FLASH] = LittleFS.usedBytes(); storTotal[ST_FLASH] = LittleFS.totalBytes(); }
@@ -664,22 +699,83 @@ static bool recHandle(RecAction a) {
       return false;
     case REC_STOP:
       if (recState == 0) { setRecErr("Not recording"); return false; }
-      recClose(); Serial.println("REC: stopped."); return true;
+      recClose(); autoStarted = false; autoArmed = false; preCount = 0; Serial.println("REC: stopped."); return true;
   }
   return false;
 }
 
-static void writeRow(const Pz& s) {
-  struct tm t; int ms; nowParts(t, ms);
+static bool writeRowAt(const struct tm& t, int ms, const Pz& s, float hp, float m1, float m2, float m3) {
   char line[112];
   int n = snprintf(line, sizeof(line), "%02d:%02d:%02d.%03d,%.2f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f\n",
-    t.tm_hour, t.tm_min, t.tm_sec, ms, s.v, s.a, s.p, (float)rumblePct,
-    (float)livePct[0], (float)livePct[1], (float)livePct[2]);
-  if (!bufAppend(line, n)) { recAbort("Write failed — storage removed?", true); return; }
+    t.tm_hour, t.tm_min, t.tm_sec, ms, s.v, s.a, s.p, hp, m1, m2, m3);
+  if (!bufAppend(line, n)) { recAbort("Write failed — storage removed?", true); return false; }
   lastLogged = s; haveLogged = true;
+  return true;
+}
+static void writeRow(const Pz& s) {
+  struct tm t; int ms; nowParts(t, ms);
+  writeRowAt(t, ms, s, (float)rumblePct, (float)livePct[0], (float)livePct[1], (float)livePct[2]);
+}
+
+// ---- Auto-record (Bluetooth mode): rolling pre-record history + start/stop on current ----
+static void preFeed(const Pz& s) {
+  if (!preBuf) { preBuf = (PreRow*)ps_malloc(sizeof(PreRow) * PRE_N); if (!preBuf) return; }
+  PreRow& r = preBuf[preHead];
+  nowParts(r.t, r.ms); r.s = s; r.hp = (float)rumblePct; r.m1 = livePct[0]; r.m2 = livePct[1]; r.m3 = livePct[2]; r.atMs = millis();
+  preHead = (preHead + 1) % PRE_N; if (preCount < PRE_N) preCount++;
+}
+// Write the last preS seconds (before the newest sample), thinned to the fixed interval when that mode is chosen.
+static void preFlush(float preS, const RecordCfg& rc) {
+  if (!preBuf || preCount == 0 || preS <= 0) return;
+  uint32_t now = millis(); uint32_t lastW = 0; bool first = true;
+  for (int k = preCount - 1; k >= 1; k--) {               // oldest..newest-1 (newest is written by the normal path)
+    PreRow& r = preBuf[(preHead - 1 - k + 2 * PRE_N) % PRE_N];
+    if ((now - r.atMs) > (uint32_t)(preS * 1000.0f)) continue;
+    if (rc.mode == 0 && !first && (r.atMs - lastW) < (uint32_t)(rc.intervalS * 1000.0f)) continue;
+    if (!writeRowAt(r.t, r.ms, r.s, r.hp, r.m1, r.m2, r.m3)) return;
+    lastW = r.atMs; first = false;
+  }
+}
+
+static void autoStep() {
+  if (operatingMode != MODE_BLUETOOTH) return;
+  AutoRecCfg c = getAuto();
+  Pz s = pzGet();
+  if (!c.en) { preCount = 0; autoStarted = false; return; }
+  if (!s.have || !s.online) return;
+  uint32_t now = millis();
+  if (recState == 0) {
+    autoStarted = false;
+    if (s.seq != preSeq) { preSeq = s.seq; preFeed(s); }
+    if (!autoArmed && s.a <= c.stopA) autoArmed = true;
+    if (autoArmed && s.a >= c.startA && now - autoRetryMs >= 5000) {
+      autoRetryMs = now;
+      RecordCfg rc = getRecordCfg();
+      if (recStart()) {
+        autoStarted = true; autoLowSince = 0; pendingFb = FB_REC_START_OK;
+        preFlush(c.preS, rc);
+        writeRow(s);
+        if (rc.mode == 0) nextDueUs = esp_timer_get_time() + (int64_t)(rc.intervalS * 1e6f);
+        Serial.printf("AUTO: recording started at %.3f A (pre-record %.0f s)\n", s.a, c.preS);
+      } else {
+        pendingFb = FB_REC_START_ERR;
+        Serial.printf("AUTO: start failed — %s\n", recErr);
+      }
+    }
+  } else if (autoStarted) {
+    if (s.a <= c.stopA) {
+      if (!autoLowSince) autoLowSince = now ? now : 1;
+      else if (now - autoLowSince >= (uint32_t)(c.stopS * 1000.0f)) {
+        recClose(); autoStarted = false; autoArmed = false; autoLowSince = 0; preCount = 0;
+        pendingFb = FB_REC_STOP_OK;
+        Serial.printf("AUTO: recording stopped (current <= %.2f A for %.0f s)\n", c.stopA, c.stopS);
+      }
+    } else autoLowSince = 0;
+  }
 }
 
 static void recordStep() {
+  autoStep();
   if (recState == 0) return;
   uint32_t now = millis();
 
@@ -1001,12 +1097,14 @@ static void handleStatus(AsyncWebServerRequest* r) {
 }
 
 static void handleCfg(AsyncWebServerRequest* r) {
-  HapticCfg h = getHaptic(); RecordCfg c = getRecordCfg(); MotorCapCfg m = getCap();
-  char b[420];
+  HapticCfg h = getHaptic(); RecordCfg c = getRecordCfg(); MotorCapCfg m = getCap(); AutoRecCfg ar = getAuto();
+  char b[640];
   snprintf(b, sizeof(b),
     "{\"vmin\":%.0f,\"vmax\":%.0f,\"amin\":%.2f,\"amax\":%.2f,\"wmin\":%.1f,\"wmax\":%.1f,\"hsrc\":%d,"
-    "\"rmode\":%d,\"rint\":%.1f,\"rdv\":%.2f,\"rda\":%.3f,\"rdw\":%.2f,\"capm1\":%.0f,\"capm2\":%.0f,\"capm3\":%.0f}",
-    h.minVib, h.maxVib, h.minA, h.maxA, h.minW, h.maxW, h.src, c.mode, c.intervalS, c.dV, c.dA, c.dW, m.m1, m.m2, m.m3);
+    "\"rmode\":%d,\"rint\":%.1f,\"rdv\":%.2f,\"rda\":%.3f,\"rdw\":%.2f,\"capm1\":%.0f,\"capm2\":%.0f,\"capm3\":%.0f,"
+    "\"aren\":%d,\"arsa\":%.2f,\"arso\":%.2f,\"arst\":%.0f,\"arpre\":%.1f}",
+    h.minVib, h.maxVib, h.minA, h.maxA, h.minW, h.maxW, h.src, c.mode, c.intervalS, c.dV, c.dA, c.dW, m.m1, m.m2, m.m3,
+    ar.en, ar.startA, ar.stopA, ar.stopS, ar.preS);
   sendJson(r, b);
 }
 
@@ -1061,6 +1159,12 @@ static void handleSetRecord(AsyncWebServerRequest* r) {
   }
   portENTER_CRITICAL(&gMux); recordCfg = { (uint8_t)mode, iv, dv, da, dw }; portEXIT_CRITICAL(&gMux);
   saveRecordCfg();
+  sendJson(r, "{\"ok\":true}");
+}
+
+static void handleSetAuto(AsyncWebServerRequest* r) {
+  const char* e = setAutoCfg(arg(r, "en").toInt(), arg(r, "sa").toFloat(), arg(r, "so").toFloat(), arg(r, "st").toFloat(), arg(r, "pre").toFloat());
+  if (e) { String j = String("{\"ok\":false,\"err\":\"") + e + "\"}"; sendJson(r, j.c_str()); return; }
   sendJson(r, "{\"ok\":true}");
 }
 
@@ -1378,10 +1482,11 @@ static bool jHex(const String& j, const char* key, char* out, size_t n) {    // 
 
 // ---- Remote settings jobs (from the server page) -----------------------------------------
 static void relayGetCfg(HTTPClient& http, WiFiClientSecure& cl, const NetCfg& c, const char* id) {
-  RecordCfg r = getRecordCfg(); NetCfg n = getNet();
-  char b[220];
-  snprintf(b, sizeof(b), "{\"ok\":true,\"rec\":{\"mode\":%d,\"interval\":%.2f,\"dv\":%.3f,\"da\":%.3f,\"dw\":%.3f},\"net\":{",
-           (int)r.mode, r.intervalS, r.dV, r.dA, r.dW);
+  RecordCfg r = getRecordCfg(); NetCfg n = getNet(); AutoRecCfg a = getAuto();
+  char b[330];
+  snprintf(b, sizeof(b), "{\"ok\":true,\"rec\":{\"mode\":%d,\"interval\":%.2f,\"dv\":%.3f,\"da\":%.3f,\"dw\":%.3f},"
+           "\"auto\":{\"en\":%d,\"sa\":%.2f,\"so\":%.2f,\"st\":%.0f,\"pre\":%.1f},\"net\":{",
+           (int)r.mode, r.intervalS, r.dV, r.dA, r.dW, (int)a.en, a.startA, a.stopA, a.stopS, a.preS);
   String j = String(b) + "\"s1\":\"" + jsonEsc(n.ssid[0]) + "\",\"e1\":" + (int)n.en[0] + ",\"k1\":" + (n.key[0][0] ? 1 : 0) +
              ",\"s2\":\"" + jsonEsc(n.ssid[1]) + "\",\"e2\":" + (int)n.en[1] + ",\"k2\":" + (n.key[1][0] ? 1 : 0) + "}}";
   relayReply(http, cl, c, id, j);
@@ -1395,6 +1500,12 @@ static void relaySetRec(HTTPClient& http, WiFiClientSecure& cl, const NetCfg& c,
   portENTER_CRITICAL(&gMux); recordCfg = { (uint8_t)mode, iv, dv, da, dw }; portEXIT_CRITICAL(&gMux);
   saveRecordCfg();
   Serial.println("RELAY: recording trigger settings updated from the server");
+  relayReply(http, cl, c, id, "{\"ok\":true}");
+}
+static void relaySetAuto(HTTPClient& http, WiFiClientSecure& cl, const NetCfg& c, const String& job, const char* id) {
+  const char* e = setAutoCfg((int)jNum(job, "en", -1), (float)jFloat(job, "sa", -1), (float)jFloat(job, "so", -1), (float)jFloat(job, "st", -1), (float)jFloat(job, "pre", -1));
+  if (e) { String j = String("{\"ok\":false,\"err\":\"") + e + "\"}"; relayReply(http, cl, c, id, j); return; }
+  Serial.println("RELAY: auto-record settings updated from the server");
   relayReply(http, cl, c, id, "{\"ok\":true}");
 }
 static void relaySetSsid2(HTTPClient& http, WiFiClientSecure& cl, const NetCfg& c, const String& job, const char* id) {
@@ -1452,6 +1563,7 @@ void relayTaskFn(void*) {
           else if (!strcmp(op, "get")) relayServeGet(http, cl, c, job, id);
           else if (!strcmp(op, "getcfg"))   relayGetCfg(http, cl, c, id);
           else if (!strcmp(op, "setrec"))   relaySetRec(http, cl, c, job, id);
+          else if (!strcmp(op, "setauto"))  relaySetAuto(http, cl, c, job, id);
           else if (!strcmp(op, "setssid2")) relaySetSsid2(http, cl, c, job, id);
           else if (!strcmp(op, "ap")) {                    // "Reboot into AP mode" button on the server page
             relayReply(http, cl, c, id, "{\"ok\":true}");
@@ -1663,6 +1775,7 @@ static void startWeb(bool apMode) {
   server.on("/sethaptic",   HTTP_GET, handleSetHaptic);
   server.on("/setmotorcap", HTTP_GET, handleSetMotorCap);
   server.on("/setrecord",   HTTP_GET, handleSetRecord);
+  server.on("/setauto",     HTTP_GET, handleSetAuto);
   server.on("/recordctl",   HTTP_GET, handleRecordCtl);
   server.on("/files",       HTTP_GET, handleFiles);
   server.on("/download",    HTTP_GET, handleDownload);

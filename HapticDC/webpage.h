@@ -17,7 +17,7 @@
  *   - Sections: Control · Live readings · Recording + files (SD card and
  *     internal flash) · Haptic config · Max motor power · Clock & reboot.
  *   - Config/file actions stay plain HTTP (rare, not latency-critical):
- *     /cfg /sethaptic /setmotorcap /setrecord /recordctl /files /download
+ *     /cfg /sethaptic /setmotorcap /setrecord /setauto /recordctl /files /download
  *     /delete /synctime /reboot /status
  */
 #ifndef WEBPAGE_H
@@ -224,6 +224,21 @@ const char PAGE_HTML[] PROGMEM = R"HTMLPAGE(
     <div class="savebar">
       <button class="primary" onclick="saveRecord()">Save recording config</button>
       <div class="msg" id="rmsg"></div>
+    </div>
+    <div class="sub" style="margin:16px 0 8px"><b>Auto-record (Bluetooth mode only)</b> &mdash; starts and stops by itself from the current, no A / B press needed. B still stops manually; auto-record then waits until the current has dropped to the stop level before it can start again.</div>
+    <div class="grid2">
+      <div class="field"><label>Auto-record</label>
+        <select id="aren"><option value="0">Off</option><option value="1">On</option></select></div>
+      <div class="field"><label>Pre-record</label><input type="number" id="arpre" min="0" max="10" step="0.5"><div class="u">seconds kept from before the start (0 &ndash; 10)</div></div>
+    </div>
+    <div class="grid3">
+      <div class="field"><label>Start when A &ge;</label><input type="number" id="arsa" min="0.01" step="0.05"><div class="u">Ampere</div></div>
+      <div class="field"><label>Stop when A &le;</label><input type="number" id="arso" min="0" step="0.05"><div class="u">Ampere</div></div>
+      <div class="field"><label>&hellip; for more than</label><input type="number" id="arst" min="1" max="3600" step="1"><div class="u">seconds</div></div>
+    </div>
+    <div class="savebar">
+      <button class="primary" onclick="saveAuto()">Save auto-record</button>
+      <div class="msg" id="armsg"></div>
     </div>
     <div class="sub" style="margin-top:10px">
       In Bluetooth mode the controller does the same with <b>A</b> start, <b>B</b> stop, <b>LB</b> pause/resume
@@ -514,6 +529,14 @@ function saveRecord(){
     .then(function(r){ return r.json(); }).then(function(j){ msg('rmsg', j.ok, j.ok ? 'Saved — persists across power off.' : j.err); });
 }
 
+function saveAuto(){
+  var sa = num('arsa'), so = num('arso'), st = num('arst'), pre = num('arpre');
+  if(isNaN(sa) || sa < 0.01 || isNaN(so) || so < 0 || isNaN(st) || st < 1 || st > 3600 || isNaN(pre) || pre < 0 || pre > 10){
+    msg('armsg', false, 'Check the values: start ≥ 0.01 A, stop ≥ 0 A, delay 1–3600 s, pre-record 0–10 s.'); return; }
+  fetch('/setauto?en=' + $('aren').value + '&sa=' + sa + '&so=' + so + '&st=' + st + '&pre=' + pre)
+    .then(function(r){ return r.json(); }).then(function(j){ msg('armsg', j.ok, j.ok ? 'Saved — persists across power off.' : j.err); });
+}
+
 /* ================= files ================= */
 function fmtB(b){
   if(b > 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
@@ -578,6 +601,7 @@ function loadCfg(){
     $('wmin').value = s.wmin; $('wmax').value = s.wmax; hsrc = s.hsrc; segUI();
     $('rmode').value = s.rmode; $('rint').value = s.rint; $('rdv').value = s.rdv; $('rda').value = s.rda; $('rdw').value = s.rdw;
     $('capm1').value = s.capm1; $('capm2').value = s.capm2; $('capm3').value = s.capm3;
+    $('aren').value = s.aren; $('arsa').value = s.arsa; $('arso').value = s.arso; $('arst').value = s.arst; $('arpre').value = s.arpre;
     recModeUI(); mapUI();
   });
 }
