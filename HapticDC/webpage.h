@@ -328,6 +328,7 @@ const char PAGE_HTML[] PROGMEM = R"HTMLPAGE(
       </div>
       <div class="chk"><input type="checkbox" id="nxt"> forget the saved token</div>
     </div>
+    <div class="sub" id="netboot" style="margin-bottom:12px"></div>
     <div class="savebar">
       <button class="primary" onclick="saveNet()">Save network settings</button>
       <div class="msg" id="netmsg"></div>
@@ -593,6 +594,7 @@ function loadNet(){
       $('ns'+i).value = j['s'+i]; $('ne'+i).checked = !!j['e'+i]; $('nk'+i).value = ''; $('nx'+i).checked = false;
       $('nk'+i).placeholder = j['k'+i] ? '\u2022\u2022\u2022\u2022\u2022\u2022 saved \u2014 empty keeps it' : '(none saved)';
     });
+    $('netboot').textContent = 'Last boot: ' + j.boot;
     $('nsrv').value = j.srv; $('ndev').value = j.dev; $('nrel').checked = !!j.rel; $('ntok').value = ''; $('nxt').checked = false;
     $('ntok').placeholder = j.tok ? '\u2022\u2022\u2022\u2022\u2022\u2022 saved \u2014 empty keeps it' : '(none saved)';
   });

@@ -89,6 +89,7 @@
 // 1. INCLUDES
 // ==========================================================================
 #include <Arduino.h>
+#include <stdarg.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -1193,45 +1194,68 @@ static bool bootBtnLongPress() {
   down = 0; return false;
 }
 
-// Tries SSID-1 then SSID-2 (only networks that are actually in range). Blocking,
-// runs once from setup(). Returns true when connected.
+static char netBootMsg[220] = "The WiFi chain did not run this boot (started in Bluetooth or forced-AP mode).";
+static void bootNote(const char* fmt, ...) {          // serial + a summary the settings page shows
+  char b[110]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
+  Serial.printf("NET: %s\n", b);
+  if (strstr(netBootMsg, "did not run")) netBootMsg[0] = 0;
+  if (netBootMsg[0]) strlcat(netBootMsg, " | ", sizeof(netBootMsg));
+  strlcat(netBootMsg, b, sizeof(netBootMsg));
+}
+static const char* wlText(int st) {
+  switch (st) {
+    case 1: return "network not found"; case 4: return "connect failed (wrong key?)";
+    case 5: return "connection lost"; case 6: return "disconnected / auth failed"; case 0: return "idle";
+    default: return "unknown";
+  }
+}
+
+// Tries SSID-1 then SSID-2. Blocking, runs once from setup(). Returns true when connected.
+// The scan is informational only: a scan right after boot can miss networks, and the
+// connection attempt itself is what decides (2 tries of 7 s per network).
 static bool connectStaChain() {
   NetCfg c = getNet();
   bool any = false;
   for (int i = 0; i < 2; i++) if (c.en[i] && c.ssid[i][0]) any = true;
   if (!any || !c.relay || !c.server[0] || !c.token[0]) {
-    Serial.printf("NET: not configured → AP mode  [SSID enabled: %s | remote access enabled: %s | server URL: %s | token: %s]\n",
-                  any ? "yes" : "NO", c.relay ? "yes" : "NO", c.server[0] ? "set" : "MISSING", c.token[0] ? "set" : "MISSING");
+    bootNote("not configured → AP mode  [SSID enabled: %s | remote access enabled: %s | server URL: %s | token: %s]",
+             any ? "yes" : "NO", c.relay ? "yes" : "NO", c.server[0] ? "set" : "MISSING", c.token[0] ? "set" : "MISSING");
     return false;
   }
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.setHostname("hapticdc");
-  Serial.println("NET: scanning for configured networks…");
+  delay(100);
   int n = WiFi.scanNetworks();
+  Serial.printf("NET: scan found %d network(s)\n", n);
   for (int i = 0; i < 2; i++) {
     if (!c.en[i] || !c.ssid[i][0]) continue;
-    bool seen = (n < 0);                                   // scan failed → just try
-    for (int k = 0; k < n && !seen; k++) if (WiFi.SSID(k) == c.ssid[i]) seen = true;
-    if (!seen) { Serial.printf("NET: SSID-%d \"%s\" not in range\n", i + 1, c.ssid[i]); continue; }
-    Serial.printf("NET: connecting to SSID-%d \"%s\"…\n", i + 1, c.ssid[i]);
-    WiFi.begin(c.ssid[i], c.key[i][0] ? c.key[i] : nullptr);
-    uint32_t t0 = millis();
-    while (millis() - t0 < WIFI_CONNECT_TIMEOUT_MS) {
-      if (WiFi.status() == WL_CONNECTED) {
-        Serial.printf("NET: connected to \"%s\", IP %s, RSSI %d dBm\n", c.ssid[i], WiFi.localIP().toString().c_str(), WiFi.RSSI());
-        WiFi.scanDelete();
-        return true;
+    int rssi = 0; bool seen = false;
+    for (int k = 0; k < n && !seen; k++) if (WiFi.SSID(k) == c.ssid[i]) { seen = true; rssi = WiFi.RSSI(k); }
+    if (seen) Serial.printf("NET: SSID-%d \"%s\" visible (%d dBm)\n", i + 1, c.ssid[i], rssi);
+    else      Serial.printf("NET: SSID-%d \"%s\" not seen in the scan — trying anyway\n", i + 1, c.ssid[i]);
+    for (int attempt = 1; attempt <= 2; attempt++) {
+      Serial.printf("NET: connecting to SSID-%d \"%s\" (try %d)…\n", i + 1, c.ssid[i], attempt);
+      WiFi.disconnect(false, false);
+      WiFi.begin(c.ssid[i], c.key[i][0] ? c.key[i] : nullptr);
+      uint32_t t0 = millis();
+      while (millis() - t0 < WIFI_CONNECT_TIMEOUT_MS / 2) {
+        if (WiFi.status() == WL_CONNECTED) {
+          bootNote("connected to SSID-%d \"%s\", IP %s, %d dBm", i + 1, c.ssid[i], WiFi.localIP().toString().c_str(), WiFi.RSSI());
+          WiFi.scanDelete();
+          return true;
+        }
+        if (bootBtnLongPress()) { bootNote("BOOT button held → AP mode"); WiFi.disconnect(true); WiFi.scanDelete(); return false; }
+        delay(100);
       }
-      if (bootBtnLongPress()) { Serial.println("NET: BOOT button held → AP mode"); WiFi.disconnect(true); WiFi.scanDelete(); return false; }
-      delay(100);
     }
-    Serial.printf("NET: SSID-%d failed (status %d) — wrong key?\n", i + 1, (int)WiFi.status());
+    int st = (int)WiFi.status();
+    bootNote("SSID-%d \"%s\" failed: %s%s", i + 1, c.ssid[i], wlText(st), seen ? "" : " (not in scan)");
     WiFi.disconnect(true);
   }
   WiFi.scanDelete();
-  Serial.println("NET: no configured network available → AP mode");
+  bootNote("no configured network available → AP mode");
   return false;
 }
 
@@ -1364,6 +1388,7 @@ static void handleNetCfg(AsyncWebServerRequest* r) {
     j += String("\"s") + (i + 1) + "\":\"" + jsonEsc(c.ssid[i]) + "\",\"e" + (i + 1) + "\":" + (int)c.en[i] +
          ",\"k" + (i + 1) + "\":" + (c.key[i][0] ? 1 : 0) + ",";
   }
+  j += String("\"boot\":\"") + jsonEsc(netBootMsg) + "\",";
   j += String("\"dev\":\"") + jsonEsc(c.dev) + "\",\"srv\":\"" + jsonEsc(c.server) + "\",\"tok\":" + (c.token[0] ? 1 : 0) +
        ",\"rel\":" + (int)c.relay + "}";
   sendJson(r, j);                                          // keys/token are NEVER sent back
