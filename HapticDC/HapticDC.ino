@@ -265,6 +265,7 @@ static volatile bool     recReplyOk = false;
 static uint32_t          recNextId = 1;
 
 uint32_t rebootAtMs = 0;
+volatile bool rebootToWifi = false;              // web "Reboot & join WiFi": skip the 60 s pad search
 
 // Operating mode (decided once at boot, see header)
 // MODE_WIFI = access-point mode (web UI, control, settings); MODE_STA = joined your WiFi (file relay only)
@@ -1019,6 +1020,7 @@ static void handleSyncTime(AsyncWebServerRequest* r) {
 
 static void handleReboot(AsyncWebServerRequest* r) {
   sendJson(r, "{\"ok\":true}");
+  rebootToWifi = (arg(r, "wifi") == "1");
   rebootAtMs = millis() + 500;
 }
 
@@ -1198,7 +1200,8 @@ static bool connectStaChain() {
   bool any = false;
   for (int i = 0; i < 2; i++) if (c.en[i] && c.ssid[i][0]) any = true;
   if (!any || !c.relay || !c.server[0] || !c.token[0]) {
-    Serial.println("NET: no enabled SSID, or remote file access not configured → AP mode");
+    Serial.printf("NET: not configured → AP mode  [SSID enabled: %s | remote access enabled: %s | server URL: %s | token: %s]\n",
+                  any ? "yes" : "NO", c.relay ? "yes" : "NO", c.server[0] ? "set" : "MISSING", c.token[0] ? "set" : "MISSING");
     return false;
   }
   WiFi.persistent(false);
@@ -1563,6 +1566,7 @@ void loop() {
     requestWifiModeAndRestart();                   // → WiFi chain; never returns
 
   if (rebootAtMs && millis() >= rebootAtMs) {
+    if (rebootToWifi) requestWifiModeAndRestart();   // → WiFi chain now (no pad search); never returns
     stopAllMotors();
     delay(50);
     ESP.restart();

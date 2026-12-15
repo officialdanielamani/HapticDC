@@ -49,6 +49,8 @@ green = pad connected, cyan = AP mode, magenta = STA / file relay, red = recordi
 Failsafes: web input older than 300 ms → motors 0; pad link loss (2 s BLE timeout) → motors 0.
 Max-power caps apply to both control paths at one choke point.
 
+**Reboot & join WiFi** (AP page, next to Reboot) restarts straight into the WiFi chain, skipping the 60 s pad search — use it to test your network settings. A plain *Reboot* always searches for the pad first.
+
 **BOOT button (GPIO0):** hold it for 2 s *after the board has started* (in Bluetooth search or STA mode) to restart straight
 into AP mode. GPIO0 is a strapping pin — never hold it while powering up or pressing reset (that enters the serial bootloader).
 In STA mode nothing can start a recording (no pad, no web page) — start recordings in Bluetooth or AP mode; STA mode is for
