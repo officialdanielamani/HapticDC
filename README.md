@@ -30,7 +30,7 @@ Power on ─► BLUETOOTH MODE: scan for the Xbox pad up to 60 s  (no WiFi, no w
               │ pad found → stay here; the pad auto-reconnects if the link drops
               │ no pad in 60 s → restart
               ▼
-            WIFI CHAIN (only if remote file access is configured):
+            WIFI CHAIN (whenever SSID-1 or SSID-2 is enabled):
               SSID-1 in range? connect (12 s)  →  else SSID-2  →  else ↓
               │ connected                                │ nothing available / not configured
               ▼                                          ▼
@@ -81,7 +81,7 @@ is listed but locked until the recording stops.
 * SSID-1 / SSID-2 (+ keys, enable switches, *Scan*, *Test*), server URL `https://files.example.com`, the device token
   from `.env`, a device name, *Remote file access: enabled* → **Save**, then **Reboot**.
 * Keys and the token are stored in NVS and are never sent back to the page (empty field = keep).
-* The boot chain only runs when at least one SSID is enabled **and** the server URL + token are set; otherwise it goes straight to AP mode.
+* The boot chain runs whenever at least one SSID is enabled. Remote file access is optional: with it off, or with the URL / token blank, the board still joins your WiFi but nothing else runs in STA mode (no page, no relay) — hold BOOT for 2 s to get back to the AP. The relay starts only when *enabled + server URL + token* are all set.
 * Hidden SSIDs are not supported (the board only tries networks it can see in a scan).
 
 **TLS verification:** by default the ESP32 encrypts but does **not** verify the server certificate (`RELAY_CA_PEM` is empty in

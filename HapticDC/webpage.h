@@ -296,7 +296,7 @@ const char PAGE_HTML[] PROGMEM = R"HTMLPAGE(
     <h2>Network &amp; remote files</h2>
     <div class="sub" style="margin-bottom:14px">
       Boot order: Bluetooth pad (60 s) &rarr; SSID-1 &rarr; SSID-2 &rarr; this access point. When the board joins
-      your WiFi it only serves the file list / downloads to your own server &mdash; no control, no web page.
+      your WiFi it has no page of its own and no motor control; if remote file access is set up (enabled + server URL + token) it also serves the file list / downloads to your own server. Remote access is optional &mdash; WiFi connects without it.
       Hold the board&rsquo;s <b>BOOT</b> button for 2 s (after it has started) to come back to this access point.
       Saved keys and the token are never shown again; leave a field empty to keep it.
     </div>

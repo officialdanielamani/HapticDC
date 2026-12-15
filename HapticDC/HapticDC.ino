@@ -11,7 +11,7 @@
  *                        │         the pad auto-reconnects if the link drops)
  *                        │ not found in 60 s → set NVS flag, restart
  *                        ▼
- *                     WIFI CHAIN: SSID-1 → SSID-2 (only if remote file access is set up)
+ *                     WIFI CHAIN: SSID-1 → SSID-2 (whenever one is enabled)
  *                        │ joined → STA MODE: file relay only (outbound HTTPS to your
  *                        │          server; no web server / motors / Bluetooth)
  *                        │ nothing available → AP MODE: softAP + web UI (no Bluetooth)
@@ -1253,11 +1253,7 @@ static bool connectStaChain() {
   NetCfg c = getNet();
   bool any = false;
   for (int i = 0; i < 2; i++) if (c.en[i] && c.ssid[i][0]) any = true;
-  if (!any || !c.relay || !c.server[0] || !c.token[0]) {
-    bootNote("not configured → AP mode  [SSID enabled: %s | remote access enabled: %s | server URL: %s | token: %s]",
-             any ? "yes" : "NO", c.relay ? "yes" : "NO", c.server[0] ? "set" : "MISSING", c.token[0] ? "set" : "MISSING");
-    return false;
-  }
+  if (!any) { bootNote("no WiFi network enabled (SSID-1 / SSID-2) → AP mode"); return false; }   // remote access is NOT required to join WiFi
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -1455,8 +1451,7 @@ static void handleSetNet(AsyncWebServerRequest* r) {
     if (tok.length() > 70) { sendJson(r, "{\"ok\":false,\"err\":\"Token too long\"}"); return; }
     strlcpy(c.token, tok.c_str(), sizeof(c.token));
   }
-  c.relay = parg(r, "rel") == "1";
-  if (c.relay && (!c.server[0] || !c.token[0])) { sendJson(r, "{\"ok\":false,\"err\":\"Remote file access needs a server URL and a token\"}"); return; }
+  c.relay = parg(r, "rel") == "1";            // may be on with blank URL/token: it then simply stays inactive
   if (!saveNetCfg(c)) { sendJson(r, "{\"ok\":false,\"err\":\"Could not store the settings in flash (NVS full?) \\u2014 see the serial monitor; try Tools > Erase All Flash once.\"}"); return; }
   sendJson(r, "{\"ok\":true}");
 }
@@ -1604,8 +1599,13 @@ void setup() {
     bool sta = (boot == BOOT_CHAIN) && connectStaChain();   // BOOT_AP skips the chain
     if (sta) {
       operatingMode = MODE_STA;
-      Serial.println("MODE: STA — joined WiFi, remote file access only (no web server, no motors, no Bluetooth). Hold BOOT 2 s for AP mode.");
-      xTaskCreatePinnedToCore(relayTaskFn, "relay", 16384, nullptr, 1, nullptr, 0);
+      NetCfg n = getNet();
+      if (n.relay && n.server[0] && n.token[0]) {
+        Serial.println("MODE: STA — joined WiFi, remote file access running (no web server, no motors, no Bluetooth). Hold BOOT 2 s for AP mode.");
+        xTaskCreatePinnedToCore(relayTaskFn, "relay", 16384, nullptr, 1, nullptr, 0);
+      } else {
+        Serial.println("MODE: STA — joined WiFi; remote file access is off or incomplete (needs enabled + server URL + token), so nothing else runs. Hold BOOT 2 s for AP mode.");
+      }
     } else {
       operatingMode = MODE_WIFI;
       Serial.println("MODE: AP — access point + web UI (Bluetooth off). Reboot to search for the pad again.");
