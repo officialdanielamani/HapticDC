@@ -1141,10 +1141,32 @@ static void handleDelete(AsyncWebServerRequest* r) {
 static NetCfg netCfg;
 static NetCfg getNet() { portENTER_CRITICAL(&gMux); NetCfg c = netCfg; portEXIT_CRITICAL(&gMux); return c; }
 
+// Stored as ONE blob (namespace "net2", key "cfg") = a single atomic write/read, checked with a
+// magic number + CRC. (v1 stored ten separate keys; loadNetCfg still reads those once as a fallback.)
+struct NetBlob { uint32_t magic; uint32_t crc; NetCfg c; };
+static const uint32_t NET_MAGIC = 0x48444331;     // "HDC1"
+static uint32_t netCrc(const NetCfg& c) {
+  const uint8_t* d = (const uint8_t*)&c; uint32_t h = 2166136261u;       // FNV-1a over the struct bytes
+  for (size_t i = 0; i < sizeof(NetCfg); i++) { h ^= d[i]; h *= 16777619u; }
+  return h;
+}
+static void netSanitize(NetCfg& c) {              // force NUL terminators / booleans after any load
+  for (int i = 0; i < 2; i++) { c.ssid[i][32] = 0; c.key[i][64] = 0; c.en[i] = c.en[i] ? 1 : 0; }
+  c.dev[23] = 0; c.server[95] = 0; c.token[71] = 0; c.relay = c.relay ? 1 : 0;
+  if (!c.dev[0]) strlcpy(c.dev, "hapticdc", sizeof(c.dev));
+}
+
 static void loadNetCfg() {
   NetCfg c; memset(&c, 0, sizeof(c));
+  bool got = false;
   Preferences p;
-  if (p.begin("net", true)) {
+  if (p.begin("net2", true)) {
+    NetBlob b;
+    if (p.getBytesLength("cfg") == sizeof(b) && p.getBytes("cfg", &b, sizeof(b)) == sizeof(b) &&
+        b.magic == NET_MAGIC && b.crc == netCrc(b.c)) { c = b.c; got = true; }
+    p.end();
+  }
+  if (!got && p.begin("net", true)) {              // fallback: old per-key format
     for (int i = 0; i < 2; i++) {
       char k[4];
       snprintf(k, sizeof(k), "s%d", i + 1); p.getString(k, c.ssid[i], sizeof(c.ssid[i]));
@@ -1156,44 +1178,36 @@ static void loadNetCfg() {
     p.getString("tok", c.token, sizeof(c.token));
     c.relay = p.getUChar("rel", 0);
     p.end();
-  }
-  if (!c.dev[0]) strlcpy(c.dev, "hapticdc", sizeof(c.dev));
+    Serial.println("NET: loaded settings from the old per-key format");
+  } else if (got) Serial.println("NET: settings blob loaded (checksum ok)");
+  else Serial.println("NET: no stored network settings");
+  netSanitize(c);
   portENTER_CRITICAL(&gMux); netCfg = c; portEXIT_CRITICAL(&gMux);
 }
 
-// Writes the settings, then reads them back and compares. Returns false (and logs which
-// key) if flash storage did not take them — never report "saved" for something that won't survive a reboot.
-static bool saveNetCfg(const NetCfg& c) {
+// Writes the blob, reads it back and compares. Returns false (and logs why) if flash did not take it —
+// never report "saved" for something that will not survive a reboot.
+static bool saveNetCfg(const NetCfg& in) {
+  NetCfg c = in; netSanitize(c);
+  NetBlob b; memset(&b, 0, sizeof(b)); b.magic = NET_MAGIC; b.c = c; b.crc = netCrc(b.c);
   {
     Preferences p;
-    if (!p.begin("net", false)) { Serial.println("NET: NVS namespace \"net\" cannot be opened for writing"); return false; }
-    for (int i = 0; i < 2; i++) {
-      char k[4];
-      snprintf(k, sizeof(k), "s%d", i + 1); p.putString(k, c.ssid[i]);
-      snprintf(k, sizeof(k), "k%d", i + 1); p.putString(k, c.key[i]);
-      snprintf(k, sizeof(k), "e%d", i + 1); p.putUChar(k, c.en[i]);
-    }
-    p.putString("dev", c.dev); p.putString("srv", c.server); p.putString("tok", c.token); p.putUChar("rel", c.relay);
+    if (!p.begin("net2", false)) { Serial.println("NET: NVS namespace \"net2\" cannot be opened for writing"); return false; }
+    size_t w = p.putBytes("cfg", &b, sizeof(b));
     p.end();
+    if (w != sizeof(b)) { Serial.printf("NET: NVS write failed (%u of %u bytes written)\n", (unsigned)w, (unsigned)sizeof(b)); return false; }
   }
-  bool ok = true;
-  Preferences r;
-  if (!r.begin("net", true)) { Serial.println("NET: NVS read-back failed (namespace missing)"); return false; }
-  auto chk = [&](const char* key, const char* want) {
-    char got[100] = "";
-    r.getString(key, got, sizeof(got));
-    if (strcmp(got, want) != 0) { Serial.printf("NET: NVS write check FAILED for key \"%s\"\n", key); ok = false; }
-  };
-  for (int i = 0; i < 2; i++) {
-    char k[4];
-    snprintf(k, sizeof(k), "s%d", i + 1); chk(k, c.ssid[i]);
-    snprintf(k, sizeof(k), "k%d", i + 1); chk(k, c.key[i]);
-  }
-  chk("dev", c.dev); chk("srv", c.server); chk("tok", c.token);
-  if (r.getUChar("rel", 99) != c.relay) { Serial.println("NET: NVS write check FAILED for key \"rel\""); ok = false; }
-  r.end();
-  if (ok) { portENTER_CRITICAL(&gMux); netCfg = c; portEXIT_CRITICAL(&gMux); Serial.println("NET: settings saved to flash (verified)"); }
-  return ok;
+  NetBlob r; memset(&r, 0, sizeof(r));
+  Preferences q;
+  bool ok = q.begin("net2", true) && q.getBytes("cfg", &r, sizeof(r)) == sizeof(r) && r.magic == NET_MAGIC && r.crc == netCrc(r.c) &&
+            r.crc == b.crc;
+  q.end();
+  if (!ok) { Serial.println("NET: NVS read-back check FAILED — settings did not reach flash"); return false; }
+  portENTER_CRITICAL(&gMux); netCfg = c; portEXIT_CRITICAL(&gMux);
+  Serial.printf("NET: settings saved to flash (verified) — SSID-1 %s/%s, SSID-2 %s/%s, remote %s, server %s, token %s\n",
+                c.ssid[0][0] ? c.ssid[0] : "-", c.en[0] ? "on" : "off", c.ssid[1][0] ? c.ssid[1] : "-", c.en[1] ? "on" : "off",
+                c.relay ? "on" : "off", c.server[0] ? "set" : "-", c.token[0] ? "set" : "-");
+  return true;
 }
 
 static String jsonEsc(const String& s) {
