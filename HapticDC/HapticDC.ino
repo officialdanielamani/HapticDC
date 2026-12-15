@@ -97,6 +97,7 @@
 #include <SD_MMC.h>
 #include <LittleFS.h>
 #include <Preferences.h>
+#include <nvs.h>
 #include <Wire.h>
 #include <RTClib.h>
 #include "XboxBle.h"
@@ -1160,18 +1161,39 @@ static void loadNetCfg() {
   portENTER_CRITICAL(&gMux); netCfg = c; portEXIT_CRITICAL(&gMux);
 }
 
-static void saveNetCfg(const NetCfg& c) {
-  Preferences p;
-  if (!p.begin("net", false)) return;
+// Writes the settings, then reads them back and compares. Returns false (and logs which
+// key) if flash storage did not take them — never report "saved" for something that won't survive a reboot.
+static bool saveNetCfg(const NetCfg& c) {
+  {
+    Preferences p;
+    if (!p.begin("net", false)) { Serial.println("NET: NVS namespace \"net\" cannot be opened for writing"); return false; }
+    for (int i = 0; i < 2; i++) {
+      char k[4];
+      snprintf(k, sizeof(k), "s%d", i + 1); p.putString(k, c.ssid[i]);
+      snprintf(k, sizeof(k), "k%d", i + 1); p.putString(k, c.key[i]);
+      snprintf(k, sizeof(k), "e%d", i + 1); p.putUChar(k, c.en[i]);
+    }
+    p.putString("dev", c.dev); p.putString("srv", c.server); p.putString("tok", c.token); p.putUChar("rel", c.relay);
+    p.end();
+  }
+  bool ok = true;
+  Preferences r;
+  if (!r.begin("net", true)) { Serial.println("NET: NVS read-back failed (namespace missing)"); return false; }
+  auto chk = [&](const char* key, const char* want) {
+    char got[100] = "";
+    r.getString(key, got, sizeof(got));
+    if (strcmp(got, want) != 0) { Serial.printf("NET: NVS write check FAILED for key \"%s\"\n", key); ok = false; }
+  };
   for (int i = 0; i < 2; i++) {
     char k[4];
-    snprintf(k, sizeof(k), "s%d", i + 1); p.putString(k, c.ssid[i]);
-    snprintf(k, sizeof(k), "k%d", i + 1); p.putString(k, c.key[i]);
-    snprintf(k, sizeof(k), "e%d", i + 1); p.putUChar(k, c.en[i]);
+    snprintf(k, sizeof(k), "s%d", i + 1); chk(k, c.ssid[i]);
+    snprintf(k, sizeof(k), "k%d", i + 1); chk(k, c.key[i]);
   }
-  p.putString("dev", c.dev); p.putString("srv", c.server); p.putString("tok", c.token); p.putUChar("rel", c.relay);
-  p.end();
-  portENTER_CRITICAL(&gMux); netCfg = c; portEXIT_CRITICAL(&gMux);
+  chk("dev", c.dev); chk("srv", c.server); chk("tok", c.token);
+  if (r.getUChar("rel", 99) != c.relay) { Serial.println("NET: NVS write check FAILED for key \"rel\""); ok = false; }
+  r.end();
+  if (ok) { portENTER_CRITICAL(&gMux); netCfg = c; portEXIT_CRITICAL(&gMux); Serial.println("NET: settings saved to flash (verified)"); }
+  return ok;
 }
 
 static String jsonEsc(const String& s) {
@@ -1421,7 +1443,7 @@ static void handleSetNet(AsyncWebServerRequest* r) {
   }
   c.relay = parg(r, "rel") == "1";
   if (c.relay && (!c.server[0] || !c.token[0])) { sendJson(r, "{\"ok\":false,\"err\":\"Remote file access needs a server URL and a token\"}"); return; }
-  saveNetCfg(c);
+  if (!saveNetCfg(c)) { sendJson(r, "{\"ok\":false,\"err\":\"Could not store the settings in flash (NVS full?) \\u2014 see the serial monitor; try Tools > Erase All Flash once.\"}"); return; }
   sendJson(r, "{\"ok\":true}");
 }
 
@@ -1551,6 +1573,8 @@ void setup() {
   pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
   loadConfig();
   loadNetCfg();
+  { nvs_stats_t st; if (nvs_get_stats(nullptr, &st) == ESP_OK) Serial.printf("NVS: %u of %u entries used, %u free\n", (unsigned)st.used_entries, (unsigned)st.total_entries, (unsigned)st.free_entries); }
+  { NetCfg n = getNet(); Serial.printf("NET: loaded — SSID-1 %s/%s, SSID-2 %s/%s, remote %s, server %s, token %s\n", n.ssid[0][0] ? n.ssid[0] : "-", n.en[0] ? "on" : "off", n.ssid[1][0] ? n.ssid[1] : "-", n.en[1] ? "on" : "off", n.relay ? "on" : "off", n.server[0] ? "set" : "-", n.token[0] ? "set" : "-"); }
   initRTC();
 
   xTaskCreatePinnedToCore(pzemTaskFn,      "pzem",   4096, nullptr, PZEM_PRIO,   nullptr, 0);
