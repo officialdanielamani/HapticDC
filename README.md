@@ -34,9 +34,9 @@ Power on ─► BLUETOOTH MODE: scan for the Xbox pad up to 60 s  (no WiFi, no w
               SSID-1 in range? connect (12 s)  →  else SSID-2  →  else ↓
               │ connected                                │ nothing available / not configured
               ▼                                          ▼
-            STA MODE: file relay only                  AP MODE: access point + web UI
-            (no web server, no motors,                 (control, recording, settings;
-             no Bluetooth; dials OUT to your server)    Bluetooth off)
+            STA MODE: same web UI at the board's        AP MODE: access point + web UI
+            LAN IP (+ optional remote file relay      (control, recording, settings;
+             that dials OUT to your server)             Bluetooth off)
               │                                          │
               │ hold BOOT 2 s → AP mode                  │ web "Reboot" button or power cycle
               ▼                                          ▼
@@ -45,16 +45,22 @@ Power on ─► BLUETOOTH MODE: scan for the Xbox pad up to 60 s  (no WiFi, no w
 
 The mode flag is cleared as soon as it is read, so *any* reboot starts with the Bluetooth search.
 PZEM, RTC, SD/flash logging and the motor power caps work in every mode. NeoPixel: blue blink = searching,
-green = pad connected, cyan = AP mode, magenta = STA / file relay, red = recording, amber = paused.
+green = pad connected, cyan = AP mode, magenta = joined your WiFi (STA), red = recording, amber = paused.
 Failsafes: web input older than 300 ms → motors 0; pad link loss (2 s BLE timeout) → motors 0.
 Max-power caps apply to both control paths at one choke point.
 
 **Reboot & join WiFi** (AP page, next to Reboot) restarts straight into the WiFi chain, skipping the 60 s pad search — use it to test your network settings. A plain *Reboot* always searches for the pad first.
 
 **BOOT button (GPIO0):** hold it for 2 s *after the board has started* (in Bluetooth search or STA mode) to restart straight
-into AP mode. GPIO0 is a strapping pin — never hold it while powering up or pressing reset (that enters the serial bootloader).
-In STA mode nothing can start a recording (no pad, no web page) — start recordings in Bluetooth or AP mode; STA mode is for
-fetching files, plus live V/A/W and status on the server page.
+into AP mode; hold it **10 s** to also reset the web password to the default. GPIO0 is a strapping pin — never hold it while
+powering up or pressing reset (that enters the serial bootloader).
+
+**Web password:** the page (AP and LAN) asks for HTTP Basic login — user `admin`, default password `haptic1234`. Change it in
+*Network & remote files → Web password* (applies after a reboot); it can also be switched off there. Basic auth over plain HTTP
+can be sniffed on a shared LAN, so use a unique password and keep the board off untrusted networks.
+
+**STA mode** serves the same page (motor control, recording, files, settings) at the IP printed in the serial monitor, and as
+`http://hapticdc.local/` where mDNS works. The remote file relay (below) runs in addition when enabled.
 
 ## Remote file access (WiFi client + Docker relay + Cloudflare Tunnel)
 
@@ -64,7 +70,7 @@ Browser (anywhere) ─HTTPS─► Cloudflare ─your existing tunnel─► relay
 ESP32 (office WiFi) ── outbound HTTPS long-poll ──────┘   files stay on the SD card / flash
 ```
 
-The ESP32 never accepts incoming connections. It polls `POST /api/device/poll` (25 s hold, sends a heartbeat with IP, SSID,
+The relay itself needs no incoming connection: the ESP32 polls `POST /api/device/poll` (25 s hold, sends a heartbeat with IP, SSID,
 RSSI, V/A/W, storage); the server answers with a job — `list` or `get <name> <offset> <length>` (read-only), or `ap` (the page's *Reboot into AP mode* button: restarts the board into its settings access point) — and streams the
 bytes through to your browser in 2 MiB pieces (HTTP Range supported). Nothing is stored on the server. The file being recorded
 is listed but locked until the recording stops.
@@ -81,7 +87,7 @@ is listed but locked until the recording stops.
 * SSID-1 / SSID-2 (+ keys, enable switches, *Scan*, *Test*), server URL `https://files.example.com`, the device token
   from `.env`, a device name, *Remote file access: enabled* → **Save**, then **Reboot**.
 * Keys and the token are stored in NVS and are never sent back to the page (empty field = keep).
-* The boot chain runs whenever at least one SSID is enabled. Remote file access is optional: with it off, or with the URL / token blank, the board still joins your WiFi but nothing else runs in STA mode (no page, no relay) — hold BOOT for 2 s to get back to the AP. The relay starts only when *enabled + server URL + token* are all set.
+* The boot chain runs whenever at least one SSID is enabled. Remote file access is optional: with it off, or with the URL / token blank, the board still joins your WiFi and serves the page on your LAN; the relay starts only when *enabled + server URL + token* are all set. *Scan* works in both modes; *Test* only in AP mode.
 * Hidden SSIDs are not supported (the board only tries networks it can see in a scan).
 
 **TLS verification:** by default the ESP32 encrypts but does **not** verify the server certificate (`RELAY_CA_PEM` is empty in

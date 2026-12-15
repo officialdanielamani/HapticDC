@@ -296,9 +296,10 @@ const char PAGE_HTML[] PROGMEM = R"HTMLPAGE(
     <h2>Network &amp; remote files</h2>
     <div class="sub" style="margin-bottom:14px">
       Boot order: Bluetooth pad (60 s) &rarr; SSID-1 &rarr; SSID-2 &rarr; this access point. When the board joins
-      your WiFi it has no page of its own and no motor control; if remote file access is set up (enabled + server URL + token) it also serves the file list / downloads to your own server. Remote access is optional &mdash; WiFi connects without it.
-      Hold the board&rsquo;s <b>BOOT</b> button for 2 s (after it has started) to come back to this access point.
-      Saved keys and the token are never shown again; leave a field empty to keep it.
+      your WiFi it serves this same page at its own IP (Bluetooth off; <code>http://hapticdc.local/</code> may also work),
+      protected by the web password below. Remote file access (your own server) is optional.
+      Hold the board&rsquo;s <b>BOOT</b> button 2 s (after it has started) to come back to this access point;
+      10 s also resets the web password. Saved keys and the token are never shown again; leave a field empty to keep it.
     </div>
     <datalist id="ssidlist"></datalist>
     <div class="netbox">
@@ -329,6 +330,16 @@ const char PAGE_HTML[] PROGMEM = R"HTMLPAGE(
       <div class="chk"><input type="checkbox" id="nxt"> forget the saved token</div>
     </div>
     <div class="sub" id="netboot" style="margin-bottom:12px"></div>
+    <div class="netbox">
+      <div class="top"><span>Web password</span><label><input type="checkbox" id="nau"> required</label></div>
+      <div class="field"><label>New password (user is <b>admin</b>; empty keeps the current one)</label>
+        <input type="password" id="npw" maxlength="32" autocomplete="new-password"></div>
+      <div class="sub" id="pwwarn" style="margin-top:6px"></div>
+      <div class="savebar" style="margin-top:10px">
+        <button class="primary" onclick="saveAuth()">Save password setting</button>
+        <div class="msg" id="authmsg"></div>
+      </div>
+    </div>
     <div class="savebar">
       <button class="primary" onclick="saveNet()">Save network settings</button>
       <div class="msg" id="netmsg"></div>
@@ -588,6 +599,13 @@ function saveNet(){
     .then(function(j){ msg('netmsg', j.ok, j.ok ? 'Saved. Reboot to apply.' : j.err); if(j.ok) loadNet(); })
     .catch(function(){ msg('netmsg', false, 'Request failed.'); });
 }
+function saveAuth(){
+  var b = new URLSearchParams(); b.set('pw', $('npw').value); b.set('on', $('nau').checked ? '1' : '0');
+  fetch('/setauth', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:b.toString()})
+    .then(function(r){ return r.json(); })
+    .then(function(j){ msg('authmsg', j.ok, j.ok ? 'Saved. Applies after a reboot \u2014 then your browser will ask for the new password.' : j.err); if(j.ok){ $('npw').value = ''; loadNet(); } })
+    .catch(function(){ msg('authmsg', false, 'Request failed.'); });
+}
 function loadNet(){
   fetch('/netcfg').then(function(r){ return r.json(); }).then(function(j){
     [1,2].forEach(function(i){
@@ -595,6 +613,8 @@ function loadNet(){
       $('nk'+i).placeholder = j['k'+i] ? '\u2022\u2022\u2022\u2022\u2022\u2022 saved \u2014 empty keeps it' : '(none saved)';
     });
     $('netboot').textContent = 'Last boot: ' + j.boot;
+    $('nau').checked = !!j.au; $('npw').value = '';
+    $('pwwarn').textContent = !j.au ? 'Password is OFF \u2014 anyone who can reach this page can control the motors.' : (j.pwdef ? 'Still using the DEFAULT password (haptic1234) \u2014 please change it.' : 'A custom password is set.');
     $('nsrv').value = j.srv; $('ndev').value = j.dev; $('nrel').checked = !!j.rel; $('ntok').value = ''; $('nxt').checked = false;
     $('ntok').placeholder = j.tok ? '\u2022\u2022\u2022\u2022\u2022\u2022 saved \u2014 empty keeps it' : '(none saved)';
   });

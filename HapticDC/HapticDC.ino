@@ -12,8 +12,8 @@
  *                        │ not found in 60 s → set NVS flag, restart
  *                        ▼
  *                     WIFI CHAIN: SSID-1 → SSID-2 (whenever one is enabled)
- *                        │ joined → STA MODE: file relay only (outbound HTTPS to your
- *                        │          server; no web server / motors / Bluetooth)
+ *                        │ joined → STA MODE: same web UI at the LAN IP (password protected),
+ *                        │          + optional outbound file relay to your server; Bluetooth off
  *                        │ nothing available → AP MODE: softAP + web UI (no Bluetooth)
  *                        │   BOOT button 2 s (non-AP modes) → AP MODE
  *                        │   AP web "Reboot" button / power cycle
@@ -98,6 +98,7 @@
 #include <LittleFS.h>
 #include <Preferences.h>
 #include <nvs.h>
+#include <ESPmDNS.h>
 #include <Wire.h>
 #include <RTClib.h>
 #include "XboxBle.h"
@@ -159,6 +160,7 @@ const uint32_t TELEMETRY_MS           = 200;
 // ---- Network (WiFi client + remote file access) ------------------------------
 #define BOOT_BTN_PIN                0             // board BOOT button (strapping pin: press only AFTER boot)
 const uint32_t BOOT_BTN_HOLD_MS      = 2000;      // hold → restart into AP / settings mode
+const uint32_t BOOT_BTN_RESET_MS     = 10000;     // hold this long → also reset the web password to the default
 const uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;   // per SSID (same window the Test button uses)
 const uint32_t STA_LOST_RESTART_MS   = 180000;    // WiFi gone this long → re-run the boot chain
 // TLS to your server. Leave empty = encrypted but the server certificate is NOT verified
@@ -1224,11 +1226,12 @@ static String jsonEsc(const String& s) {
 // BOOT button (GPIO0) held ≥ 2 s → restart into the AP (settings) mode.
 // NOTE: GPIO0 is a strapping pin — never hold it while powering up / resetting,
 // that enters the serial bootloader. Press it AFTER the board is running.
-static bool bootBtnLongPress() {
+static uint32_t bootBtnHeldMs() {                          // 0 when released
   static uint32_t down = 0;
-  if (digitalRead(BOOT_BTN_PIN) == LOW) { if (!down) down = millis(); return millis() - down >= BOOT_BTN_HOLD_MS; }
-  down = 0; return false;
+  if (digitalRead(BOOT_BTN_PIN) == LOW) { if (!down) down = millis(); return millis() - down; }
+  down = 0; return 0;
 }
+static bool bootBtnLongPress() { return bootBtnHeldMs() >= BOOT_BTN_HOLD_MS; }
 
 static char netBootMsg[220] = "The WiFi chain did not run this boot (started in Bluetooth or forced-AP mode).";
 static void bootNote(const char* fmt, ...) {          // serial + a summary the settings page shows
@@ -1406,6 +1409,13 @@ void relayTaskFn(void*) {
 }
 
 // ---- Settings endpoints (AP mode only) ------------------------------------
+// Web password state (see the auth block below)
+static const char* WEB_USER = "admin";
+static const char* WEB_PASS_DEFAULT = "haptic1234";
+static char    webPass[33] = "haptic1234";
+static uint8_t webAuthOn = 1;
+static AsyncAuthenticationMiddleware authMw;
+
 static String parg(AsyncWebServerRequest* r, const char* k) {
   return r->hasParam(k, true) ? r->getParam(k, true)->value() : String("");
 }
@@ -1417,7 +1427,7 @@ static void handleNetCfg(AsyncWebServerRequest* r) {
     j += String("\"s") + (i + 1) + "\":\"" + jsonEsc(c.ssid[i]) + "\",\"e" + (i + 1) + "\":" + (int)c.en[i] +
          ",\"k" + (i + 1) + "\":" + (c.key[i][0] ? 1 : 0) + ",";
   }
-  j += String("\"boot\":\"") + jsonEsc(netBootMsg) + "\",";
+  j += String("\"boot\":\"") + jsonEsc(netBootMsg) + "\",\"au\":" + (int)webAuthOn + ",\"pwdef\":" + (!strcmp(webPass, "haptic1234") ? 1 : 0) + ",\"sta\":" + (operatingMode == MODE_STA ? 1 : 0) + ",";
   j += String("\"dev\":\"") + jsonEsc(c.dev) + "\",\"srv\":\"" + jsonEsc(c.server) + "\",\"tok\":" + (c.token[0] ? 1 : 0) +
        ",\"rel\":" + (int)c.relay + "}";
   sendJson(r, j);                                          // keys/token are NEVER sent back
@@ -1482,6 +1492,7 @@ static void handleNetScan(AsyncWebServerRequest* r) {
 static void handleNetTest(AsyncWebServerRequest* r) {
   int n = arg(r, "n").toInt();
   NetCfg c = getNet();
+  if (operatingMode != MODE_WIFI) { sendJson(r, "{\"ok\":false,\"err\":\"Test only works in AP mode (hold BOOT 2 s). You are already connected to a network.\"}"); return; }
   if ((n != 1 && n != 2) || !c.ssid[n - 1][0]) { sendJson(r, "{\"ok\":false,\"err\":\"Save the SSID first\"}"); return; }
   if (ntState == NT_RUN) { sendJson(r, "{\"ok\":false,\"err\":\"A test is already running\"}"); return; }
   strlcpy(ntMsg, "Connecting…", sizeof(ntMsg));
@@ -1494,9 +1505,8 @@ static void handleNetStatus(AsyncWebServerRequest* r) {
 }
 
 static void netStep() {                                    // called from loop(), AP mode only
-  if (operatingMode != MODE_WIFI) return;
   if (scanReq) { scanReq = false; WiFi.scanDelete(); WiFi.scanNetworks(true); }
-  if (ntState != NT_RUN) return;
+  if (operatingMode != MODE_WIFI || ntState != NT_RUN) return;
   if (!ntStart) {
     NetCfg c = getNet(); int i = ntIdx - 1;
     WiFi.mode(WIFI_AP_STA);
@@ -1517,10 +1527,58 @@ static void netStep() {                                    // called from loop()
   }
 }
 
-static void startWeb() {
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL, 0, AP_MAX_CONN);
-  Serial.printf("WiFi: AP \"%s\" pass \"%s\" → http://%s/\n", AP_SSID, AP_PASS, WiFi.softAPIP().toString().c_str());
+// ---- Web password (HTTP Basic, user "admin") — protects the AP page AND the LAN page -------------
+// Default password = "haptic1234" until you change it on the page. Stored in NVS (namespace "net2").
+// BOOT held 10 s resets it to the default (recovery). NOTE: Basic auth over plain HTTP can be sniffed on a LAN.
+
+static void loadAuth() {
+  Preferences p;
+  if (p.begin("net2", true)) {
+    char b[33] = "";
+    if (p.getString("pw", b, sizeof(b)) && strlen(b) >= 4) strlcpy(webPass, b, sizeof(webPass));
+    webAuthOn = p.getUChar("au", 1) ? 1 : 0;
+    p.end();
+  }
+}
+static bool saveAuth(const char* pw, uint8_t on) {
+  Preferences p;
+  if (!p.begin("net2", false)) return false;
+  p.putString("pw", pw); p.putUChar("au", on);
+  p.end();
+  Preferences q; char b[33] = "";
+  bool ok = q.begin("net2", true) && q.getString("pw", b, sizeof(b)) == strlen(pw) && !strcmp(b, pw) && q.getUChar("au", 9) == on;
+  q.end();
+  return ok;
+}
+static void resetWebAuth() { saveAuth(WEB_PASS_DEFAULT, 1); Serial.println("AUTH: web password reset to the default (BOOT held 10 s)"); }
+
+static void handleSetAuth(AsyncWebServerRequest* r) {
+  String pw = parg(r, "pw"); bool on = parg(r, "on") == "1";
+  const char* use = webPass;
+  if (pw.length()) {
+    if (pw.length() < 4 || pw.length() > 32) { sendJson(r, "{\"ok\":false,\"err\":\"Password must be 4\\u201332 characters\"}"); return; }
+    for (size_t i = 0; i < pw.length(); i++) if ((uint8_t)pw[i] < 0x21 || (uint8_t)pw[i] > 0x7e) { sendJson(r, "{\"ok\":false,\"err\":\"Use visible ASCII characters, no spaces\"}"); return; }
+    use = pw.c_str();
+  }
+  if (!saveAuth(use, on ? 1 : 0)) { sendJson(r, "{\"ok\":false,\"err\":\"Could not store the password in flash\"}"); return; }
+  Serial.println("AUTH: password settings saved (apply after reboot)");
+  sendJson(r, "{\"ok\":true}");
+}
+
+static void startWeb(bool apMode) {
+  if (apMode) {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL, 0, AP_MAX_CONN);
+    Serial.printf("WiFi: AP \"%s\" pass \"%s\" → http://%s/\n", AP_SSID, AP_PASS, WiFi.softAPIP().toString().c_str());
+  } else {
+    if (MDNS.begin("hapticdc")) { MDNS.addService("http", "tcp", 80); Serial.println("WiFi: also reachable as http://hapticdc.local/ (if your network/phone supports mDNS)"); }
+    Serial.printf("WiFi: web UI on your network → http://%s/\n", WiFi.localIP().toString().c_str());
+  }
+  loadAuth();
+  authMw.setUsername(WEB_USER); authMw.setPassword(webPass);
+  authMw.setAuthType(webAuthOn ? AsyncAuthType::AUTH_BASIC : AsyncAuthType::AUTH_NONE);
+  server.addMiddleware(&authMw);
+  Serial.printf("AUTH: web password %s (user \"%s\"%s)\n", webAuthOn ? "ON" : "OFF", WEB_USER, !strcmp(webPass, WEB_PASS_DEFAULT) ? ", DEFAULT password — change it" : "");
 
   WiFi.onEvent([](arduino_event_id_t ev, arduino_event_info_t) {
     if (ev == ARDUINO_EVENT_WIFI_AP_STACONNECTED)         Serial.println("WIFI: client joined the AP");
@@ -1553,6 +1611,7 @@ static void startWeb() {
   server.on("/netscan",     HTTP_GET, handleNetScan);
   server.on("/nettest",     HTTP_GET, handleNetTest);
   server.on("/netstatus",   HTTP_GET, handleNetStatus);
+  server.on("/setauth",     HTTP_POST, handleSetAuth);
   server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest* r) { r->send(204); });
   server.onNotFound([](AsyncWebServerRequest* r) { Serial.printf("WEB: 404 %s\n", r->url().c_str()); r->send(404, "text/plain", "Not found"); });
   server.begin();
@@ -1599,17 +1658,18 @@ void setup() {
     bool sta = (boot == BOOT_CHAIN) && connectStaChain();   // BOOT_AP skips the chain
     if (sta) {
       operatingMode = MODE_STA;
+      Serial.println("MODE: STA — joined your WiFi: same web UI at this IP (Bluetooth off). Hold BOOT 2 s for the access point.");
+      startWeb(false);
+      xTaskCreatePinnedToCore(telemetryTaskFn, "telem", 4096, nullptr, TELEM_PRIO, nullptr, 0);
       NetCfg n = getNet();
       if (n.relay && n.server[0] && n.token[0]) {
-        Serial.println("MODE: STA — joined WiFi, remote file access running (no web server, no motors, no Bluetooth). Hold BOOT 2 s for AP mode.");
+        Serial.println("RELAY: remote file access enabled — starting.");
         xTaskCreatePinnedToCore(relayTaskFn, "relay", 16384, nullptr, 1, nullptr, 0);
-      } else {
-        Serial.println("MODE: STA — joined WiFi; remote file access is off or incomplete (needs enabled + server URL + token), so nothing else runs. Hold BOOT 2 s for AP mode.");
-      }
+      } else Serial.println("RELAY: off (needs enabled + server URL + token).");
     } else {
       operatingMode = MODE_WIFI;
       Serial.println("MODE: AP — access point + web UI (Bluetooth off). Reboot to search for the pad again.");
-      startWeb();
+      startWeb(true);
       xTaskCreatePinnedToCore(telemetryTaskFn, "telem", 4096, nullptr, TELEM_PRIO, nullptr, 0);
     }
   }
@@ -1619,7 +1679,17 @@ void loop() {
   controlStep();
   statusLedTask();
   netStep();
-  if (operatingMode != MODE_WIFI && bootBtnLongPress()) requestApModeAndRestart();   // never returns
+  {
+    uint32_t held = bootBtnHeldMs();
+    if (held >= BOOT_BTN_RESET_MS) { resetWebAuth(); requestApModeAndRestart(); }                 // never returns
+    else if (operatingMode != MODE_WIFI && held >= BOOT_BTN_HOLD_MS) requestApModeAndRestart();  // never returns
+  }
+  if (operatingMode == MODE_STA) {                       // WiFi gone for a long time → re-run the boot chain
+    static uint32_t lostSince = 0;
+    if (WiFi.status() == WL_CONNECTED) lostSince = 0;
+    else if (!lostSince) lostSince = millis();
+    else if (millis() - lostSince > STA_LOST_RESTART_MS) requestWifiModeAndRestart();
+  }
 
   // 60 s search window — only before the first ever connection
   if (operatingMode == MODE_BLUETOOTH && !everConnected && millis() - btSearchStart >= BT_SEARCH_TIMEOUT_MS)
