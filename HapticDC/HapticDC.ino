@@ -1307,11 +1307,11 @@ static long jNum(const String& j, const char* key, long def) {
 
 static String buildHeartbeat(const NetCfg& c) {
   Pz s = pzGet();
-  char b[360];
+  char b[400];
   snprintf(b, sizeof(b),
-    "\",\"rssi\":%d,\"up\":%lu,\"rec\":%d,\"pz\":%d,\"v\":%.2f,\"a\":%.3f,\"w\":%.1f,"
+    "\",\"rssi\":%d,\"up\":%lu,\"rec\":%d,\"pz\":%d,\"v\":%.2f,\"a\":%.3f,\"w\":%.1f,\"hp\":%.1f,"
     "\"sd\":%d,\"fl\":%d,\"su\":%llu,\"st\":%llu,\"fu\":%llu,\"ft\":%llu}",
-    WiFi.RSSI(), (unsigned long)(millis() / 1000), (int)recState, s.online, s.v, s.a, s.p,
+    WiFi.RSSI(), (unsigned long)(millis() / 1000), (int)recState, s.online, s.v, s.a, s.p, (float)rumblePct,
     (int)sdMounted, (int)flashMounted,
     (unsigned long long)storUsed[ST_SD], (unsigned long long)storTotal[ST_SD],
     (unsigned long long)storUsed[ST_FLASH], (unsigned long long)storTotal[ST_FLASH]);
@@ -1321,7 +1321,7 @@ static String buildHeartbeat(const NetCfg& c) {
 
 static bool relayBegin(HTTPClient& http, WiFiClientSecure& cl, const NetCfg& c, const String& path, uint16_t timeoutMs) {
   if (!http.begin(cl, String(c.server) + path)) return false;
-  http.setReuse(false);                                    // fresh connection per request: no stale keep-alive sockets
+  http.setReuse(true);                                     // keep-alive: the live view polls ~1x/s without a TLS handshake each time
   http.setConnectTimeout(8000);
   http.setTimeout(timeoutMs);
   http.addHeader("Authorization", String("Bearer ") + c.token);
@@ -1360,6 +1360,62 @@ static void relayServeGet(HTTPClient& http, WiFiClientSecure& cl, const NetCfg& 
   Serial.printf("RELAY: sent %s [%ld+%ld] → HTTP %d\n", name, off, len, code);
 }
 
+static double jFloat(const String& j, const char* key, double def) {
+  String k = String("\"") + key + "\":";
+  int i = j.indexOf(k); if (i < 0) return def;
+  return strtod(j.c_str() + i + k.length(), nullptr);
+}
+static bool jHex(const String& j, const char* key, char* out, size_t n) {    // text sent hex-encoded (no JSON escaping issues)
+  char h[150];
+  if (!jStr(j, key, h, sizeof(h))) return false;
+  size_t L = strlen(h);
+  if ((L & 1) || L / 2 >= n) return false;
+  auto nib = [](char c) -> int { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+  for (size_t i = 0; i < L / 2; i++) { int a = nib(h[2 * i]), b = nib(h[2 * i + 1]); if (a < 0 || b < 0) return false; out[i] = (char)(a * 16 + b); }
+  out[L / 2] = 0;
+  return true;
+}
+
+// ---- Remote settings jobs (from the server page) -----------------------------------------
+static void relayGetCfg(HTTPClient& http, WiFiClientSecure& cl, const NetCfg& c, const char* id) {
+  RecordCfg r = getRecordCfg(); NetCfg n = getNet();
+  char b[220];
+  snprintf(b, sizeof(b), "{\"ok\":true,\"rec\":{\"mode\":%d,\"interval\":%.2f,\"dv\":%.3f,\"da\":%.3f,\"dw\":%.3f},\"net\":{",
+           (int)r.mode, r.intervalS, r.dV, r.dA, r.dW);
+  String j = String(b) + "\"s1\":\"" + jsonEsc(n.ssid[0]) + "\",\"e1\":" + (int)n.en[0] + ",\"k1\":" + (n.key[0][0] ? 1 : 0) +
+             ",\"s2\":\"" + jsonEsc(n.ssid[1]) + "\",\"e2\":" + (int)n.en[1] + ",\"k2\":" + (n.key[1][0] ? 1 : 0) + "}}";
+  relayReply(http, cl, c, id, j);
+}
+static void relaySetRec(HTTPClient& http, WiFiClientSecure& cl, const NetCfg& c, const String& job, const char* id) {
+  int mode = (int)jNum(job, "mode", -1);
+  float iv = (float)jFloat(job, "interval", -1), dv = (float)jFloat(job, "dv", -1), da = (float)jFloat(job, "da", -1), dw = (float)jFloat(job, "dw", -1);
+  if ((mode != 0 && mode != 1) || iv < REC_INTERVAL_MIN_S || iv > REC_INTERVAL_MAX_S || dv < 0 || da < 0 || dw < 0) {
+    relayReply(http, cl, c, id, "{\"ok\":false,\"err\":\"Interval must be 0.2-60 s, thresholds >= 0\"}"); return;
+  }
+  portENTER_CRITICAL(&gMux); recordCfg = { (uint8_t)mode, iv, dv, da, dw }; portEXIT_CRITICAL(&gMux);
+  saveRecordCfg();
+  Serial.println("RELAY: recording trigger settings updated from the server");
+  relayReply(http, cl, c, id, "{\"ok\":true}");
+}
+static void relaySetSsid2(HTTPClient& http, WiFiClientSecure& cl, const NetCfg& c, const String& job, const char* id) {
+  int en = (int)jNum(job, "en", 0), forget = (int)jNum(job, "forget", 0);
+  char ssid[40] = "", key[72] = "";
+  bool hasS = jHex(job, "ssid_h", ssid, sizeof(ssid)), hasK = jHex(job, "key_h", key, sizeof(key));
+  NetCfg n = getNet();
+  const char* err = nullptr;
+  if (hasS) { if (strlen(ssid) > 32) err = "SSID is limited to 32 characters"; else strlcpy(n.ssid[1], ssid, sizeof(n.ssid[1])); }
+  if (!err) {
+    if (forget) n.key[1][0] = 0;
+    else if (hasK && key[0]) { if (strlen(key) < 8 || strlen(key) > 64) err = "WiFi key must be 8-64 characters"; else strlcpy(n.key[1], key, sizeof(n.key[1])); }
+  }
+  n.en[1] = en ? 1 : 0;
+  if (!err && n.en[1] && !n.ssid[1][0]) err = "Enabled network needs an SSID";
+  if (!err && !saveNetCfg(n)) err = "Could not store the settings in flash";
+  if (err) { relayReply(http, cl, c, id, String("{\"ok\":false,\"err\":\"") + err + "\"}"); return; }
+  Serial.println("RELAY: SSID-2 settings updated from the server (apply after the next reboot)");
+  relayReply(http, cl, c, id, "{\"ok\":true}");
+}
+
 void relayTaskFn(void*) {
   WiFiClientSecure cl;
   if (strlen(RELAY_CA_PEM)) cl.setCACert(RELAY_CA_PEM);
@@ -1378,26 +1434,32 @@ void relayTaskFn(void*) {
     lostSince = 0;
 
     String job; int code = -1;
-    if (relayBegin(http, cl, c, "/api/device/poll", 35000)) {
-      code = http.POST(buildHeartbeat(c));
-      if (code == 200) job = http.getString();
-      http.end();
+    for (int attempt = 0; attempt < 2 && code < 0; attempt++) {      // 2nd try on a fresh socket if a kept-alive one went stale
+      if (attempt) cl.stop();
+      if (relayBegin(http, cl, c, "/api/device/poll", 35000)) {
+        code = http.POST(buildHeartbeat(c));
+        if (code == 200) job = http.getString();
+        http.end();
+      }
     }
     if (code == 200 || code == 204) {
       if (!wasOk) { wasOk = true; Serial.println("RELAY: connected to server"); }
       backoffMs = 3000;
       if (code == 200) {
-        char id[24] = "", op[8] = "";
+        char id[24] = "", op[12] = "";
         if (jStr(job, "id", id, sizeof(id)) && jStr(job, "op", op, sizeof(op))) {
           if (!strcmp(op, "list"))     relayReply(http, cl, c, id, buildFilesJson());
           else if (!strcmp(op, "get")) relayServeGet(http, cl, c, job, id);
+          else if (!strcmp(op, "getcfg"))   relayGetCfg(http, cl, c, id);
+          else if (!strcmp(op, "setrec"))   relaySetRec(http, cl, c, job, id);
+          else if (!strcmp(op, "setssid2")) relaySetSsid2(http, cl, c, job, id);
           else if (!strcmp(op, "ap")) {                    // "Reboot into AP mode" button on the server page
             relayReply(http, cl, c, id, "{\"ok\":true}");
             requestApModeAndRestart();                     // never returns
           }
         }
       }
-      vTaskDelay(pdMS_TO_TICKS(50));
+      vTaskDelay(pdMS_TO_TICKS(20));
     } else {
       if (wasOk || backoffMs == 3000) Serial.printf("RELAY: server unreachable (%d %s) — retrying\n", code, code < 0 ? HTTPClient::errorToString(code).c_str() : (code == 401 ? "bad token" : ""));
       wasOk = false;

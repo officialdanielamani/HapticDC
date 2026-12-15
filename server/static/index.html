@@ -14,13 +14,47 @@
 table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);font-size:14px}
 th{font-size:11px;text-transform:uppercase;letter-spacing:.8px;color:var(--muted)}td.n{font-family:var(--mono)}
 a.btn,button{font:inherit;font-size:13px;padding:5px 12px;border-radius:7px;border:1px solid var(--line);background:#fff;color:var(--ink);cursor:pointer;text-decoration:none}
-a.btn:hover,button:hover{border-color:var(--ok);color:var(--ok)}.muted{color:var(--muted);font-size:13px}.bad{color:var(--bad)}
+a.btn:hover,button:hover{border-color:var(--ok);color:var(--ok)}.live{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.live div{border:1px solid var(--line);border-radius:8px;padding:8px;text-align:center}.live b{display:block;font:600 22px var(--mono)}.live span{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px}.live canvas{width:100%;height:34px;display:block;margin-top:4px}
+label.f{display:block;font-size:13px;margin:8px 0 3px;color:var(--muted)}input[type=text],input[type=password],input[type=number],select{font:inherit;padding:5px 8px;border:1px solid var(--line);border-radius:7px;width:100%;max-width:300px}.row{display:flex;gap:14px;flex-wrap:wrap}
+.muted{color:var(--muted);font-size:13px}.bad{color:var(--bad)}
 </style></head><body><div class="wrap">
 <h1>HapticDC &middot; device files</h1>
 <div id="devs"></div>
 <div class="card" id="filesCard" style="display:none">
   <div class="dev" style="cursor:default"><b id="fTitle">Files</b><span><button onclick="loadFiles()">Refresh</button> <button onclick="rebootAp()" title="Restart the device into its access-point / settings mode">Reboot into AP mode</button></span></div>
   <div id="fBody" class="muted" style="margin-top:10px"></div>
+</div>
+<div class="card" id="liveCard" style="display:none">
+  <b>Live values</b> <span class="muted" id="liveSt"></span>
+  <div class="live" style="margin-top:10px">
+    <div><span>Volt</span><b id="lv">-</b><canvas id="cv"></canvas></div>
+    <div><span>Amp</span><b id="la">-</b><canvas id="ca"></canvas></div>
+    <div><span>Watt</span><b id="lw">-</b><canvas id="cw"></canvas></div>
+    <div><span>Haptic %</span><b id="lh">-</b><canvas id="ch"></canvas></div>
+  </div>
+</div>
+<div class="card" id="cfgCard" style="display:none">
+  <div class="dev" style="cursor:default"><b>Recording trigger</b><button onclick="loadCfg()">Load current</button></div>
+  <div class="row">
+    <div><label class="f">Trigger option</label><select id="rMode"><option value="0">Fixed interval</option><option value="1">On value change</option></select></div>
+    <div><label class="f">Interval (s, 0.2&ndash;60)</label><input type="number" id="rIv" step="0.1" min="0.2" max="60"></div>
+  </div>
+  <div class="row">
+    <div><label class="f">Trigger voltage &Delta; (V)</label><input type="number" id="rDv" step="0.01" min="0"></div>
+    <div><label class="f">Trigger ampere &Delta; (A)</label><input type="number" id="rDa" step="0.01" min="0"></div>
+    <div><label class="f">Trigger watt &Delta; (W)</label><input type="number" id="rDw" step="0.1" min="0"></div>
+  </div>
+  <p style="margin:12px 0 0"><button onclick="saveRec()">Save trigger</button> <span id="rMsg" class="muted"></span></p>
+  <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+  <b>SSID-2 (backup WiFi)</b>
+  <label class="f"><input type="checkbox" id="sEn"> Enabled</label>
+  <div class="row">
+    <div><label class="f">Network name</label><input type="text" id="sName" maxlength="32" autocomplete="off"></div>
+    <div><label class="f">Key (leave blank to keep current)</label><input type="password" id="sKey" autocomplete="new-password"></div>
+  </div>
+  <label class="f"><input type="checkbox" id="sForget"> Forget stored key</label>
+  <p style="margin:12px 0 0"><button onclick="saveSsid()">Save SSID-2</button> <span id="sMsg" class="muted"></span></p>
+  <p class="muted" style="margin-bottom:0">SSID-2 changes apply after the device reboots. Use a wrong name or key and the device falls back to AP mode.</p>
 </div>
 </div>
 <script>
@@ -52,7 +86,41 @@ function rebootAp(){
     setTimeout(loadDevs,1500);
   });
 }
-function pick(id){sel=id;loadDevs();loadFiles();}
+var H={v:[],a:[],w:[],h:[]},liveT=null;
+function pick(id){sel=id;H={v:[],a:[],w:[],h:[]};loadDevs();loadFiles();loadCfg();$('liveCard').style.display=$('cfgCard').style.display='block';liveLoop();}
+function spark(id,arr){var c=$(id),x=c.getContext('2d'),w=c.width=c.clientWidth*2,h=c.height=68;x.clearRect(0,0,w,h);if(arr.length<2)return;
+  var lo=Math.min.apply(0,arr),hi=Math.max.apply(0,arr);if(hi-lo<1e-6){hi+=1;lo-=1;}x.strokeStyle='#107c10';x.lineWidth=2;x.beginPath();
+  arr.forEach(function(v,i){var X=i*w/(arr.length-1),Y=h-4-(v-lo)/(hi-lo)*(h-8);i?x.lineTo(X,Y):x.moveTo(X,Y);});x.stroke();}
+function liveLoop(){
+  clearTimeout(liveT);if(!sel)return;
+  if(document.hidden){liveT=setTimeout(liveLoop,1500);return;}
+  var me=sel;
+  fetch('/api/devices/'+encodeURIComponent(me)+'/live').then(function(r){return r.json();}).then(function(d){
+    if(me!==sel)return;var i=d.info||{};
+    $('liveSt').textContent=d.online?'':'(device offline)';
+    if(d.online&&i.pz){
+      $('lv').textContent=(+i.v).toFixed(2);$('la').textContent=(+i.a).toFixed(3);$('lw').textContent=(+i.w).toFixed(1);$('lh').textContent=(+(i.hp||0)).toFixed(0);
+      [['v',i.v],['a',i.a],['w',i.w],['h',i.hp||0]].forEach(function(p){H[p[0]].push(+p[1]);if(H[p[0]].length>60)H[p[0]].shift();});
+      spark('cv',H.v);spark('ca',H.a);spark('cw',H.w);spark('ch',H.h);
+    }else if(d.online){$('liveSt').textContent='(no PZEM reading)';}
+  }).catch(function(){}).then(function(){liveT=setTimeout(liveLoop,1000);});
+}
+function jpost(u,b){return fetch('/api/devices/'+encodeURIComponent(sel)+u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(function(r){
+  if(r.ok)return r.json();return r.json().catch(function(){return {};}).then(function(j){throw new Error(typeof j.detail==='string'?j.detail:(r.status===503?'Device is offline.':r.status===504?'Device did not answer.':'Error '+r.status));});});}
+function loadCfg(){
+  if(!sel)return;$('rMsg').textContent='Loading…';
+  fetch('/api/devices/'+encodeURIComponent(sel)+'/config').then(function(r){if(!r.ok)throw new Error(r.status===503?'Device is offline.':'Error '+r.status);return r.json();}).then(function(c){
+    var r=c.rec||{},n=c.net||{};$('rMode').value=r.mode;$('rIv').value=r.interval;$('rDv').value=r.dv;$('rDa').value=r.da;$('rDw').value=r.dw;
+    $('sEn').checked=!!n.e2;$('sName').value=n.s2||'';$('sKey').value='';$('sForget').checked=false;
+    $('sKey').placeholder=n.k2?'(key stored)':'(no key stored)';$('rMsg').textContent='';
+  }).catch(function(e){$('rMsg').innerHTML='<span class="bad">'+esc(e.message)+'</span>';});
+}
+function saveRec(){$('rMsg').textContent='Saving…';
+  jpost('/rec',{mode:+$('rMode').value,interval:+$('rIv').value,dv:+$('rDv').value,da:+$('rDa').value,dw:+$('rDw').value})
+  .then(function(){$('rMsg').textContent='Saved.';}).catch(function(e){$('rMsg').innerHTML='<span class="bad">'+esc(e.message)+'</span>';});}
+function saveSsid(){$('sMsg').textContent='Saving\u2026';
+  jpost('/ssid2',{en:$('sEn').checked,ssid:$('sName').value,key:$('sKey').value,forget:$('sForget').checked})
+  .then(function(){$('sMsg').textContent='Saved \u2014 applies after reboot.';$('sKey').value='';loadCfg();}).catch(function(e){$('sMsg').innerHTML='<span class="bad">'+esc(e.message)+'</span>';});}
 function loadFiles(){
   if(!sel)return; $('filesCard').style.display='block'; $('fTitle').textContent='Files on '+sel; $('fBody').textContent='Asking the device…';
   fetch('/api/devices/'+encodeURIComponent(sel)+'/files').then(function(r){if(!r.ok)throw new Error(r.status===503?'Device is offline.':r.status===504?'Device did not answer.':'Error '+r.status);return r.json();})

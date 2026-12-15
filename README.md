@@ -75,6 +75,12 @@ RSSI, V/A/W, storage); the server answers with a job — `list` or `get <name> <
 bytes through to your browser in 2 MiB pieces (HTTP Range supported). Nothing is stored on the server. The file being recorded
 is listed but locked until the recording stops.
 
+**Live view and remote settings (no motor control — it would lag).** Select a device on the server page to get:
+- *Live values* — V, A, W and haptic % with sparklines. While the page is open the relay switches the device to ~1 s polling (back to the 25 s hold a few seconds after you close it).
+- *Recording trigger* — trigger option (fixed interval / on value change), interval, trigger voltage / ampere / watt; *Load current* reads them from the board, *Save trigger* writes and stores them in its flash.
+- *SSID-2 (backup WiFi)* — enable, name and write-only key (blank keeps the stored key). Sent over the tunnel hex-encoded, never logged or stored on the server; applies after the board's next reboot.
+Extra job ops: `getcfg`, `setrec`, `setssid2`.
+
 **1 — Server** (`server/`)
 1. On the Celeron: `cd server && cp .env.example .env`, edit it (admin password, one token per device from
    `openssl rand -hex 24`), then `docker compose up -d --build`. The relay listens on `127.0.0.1:8000` only.

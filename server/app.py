@@ -24,6 +24,8 @@ ADMIN_PASS = os.environ.get("ADMIN_PASS", "")
 CHUNK = int(os.environ.get("CHUNK_BYTES", str(2 * 1024 * 1024)))
 POLL_HOLD_S = 25          # long-poll hold; keep well under Cloudflare's 100 s
 ONLINE_S = 75             # device counts as online if it polled within this
+LIVE_HOLD_S = 1.0         # long-poll hold while someone is watching the live view (device then reports ~1x/s)
+LIVE_VIEW_S = 8           # live view stays 'on' this long after the last browser request
 LIST_TIMEOUT_S = 25
 FIRST_BYTE_TIMEOUT_S = 45
 
@@ -62,6 +64,7 @@ class Device:
         self.queue: "asyncio.Queue[Job]" = asyncio.Queue()
         self.jobs: dict[str, Job] = {}
         self.lock = asyncio.Lock()      # one job on the wire at a time, fair between list and download chunks
+        self.live_until = 0.0           # a browser is watching the live values until this time
 
     @property
     def online(self) -> bool:
@@ -102,10 +105,19 @@ async def device_poll(request: Request):
     except ValueError:
         dev.info = {}
     dev.last_seen = time.time()
-    try:
-        job = await asyncio.wait_for(dev.queue.get(), POLL_HOLD_S)
-    except asyncio.TimeoutError:
-        return Response(status_code=204)
+    start = time.time()
+    job = None
+    while True:
+        try:
+            job = dev.queue.get_nowait()
+            break
+        except asyncio.QueueEmpty:
+            pass
+        held = time.time() - start
+        limit = LIVE_HOLD_S if dev.live_until > time.time() else POLL_HOLD_S
+        if held >= limit:
+            return Response(status_code=204)
+        await asyncio.sleep(0.05)
     return Response(job.wire(), media_type="application/json")
 
 
@@ -161,15 +173,19 @@ async def submit(dev: Device, job: Job) -> Job:
     return job
 
 
-async def run_list(dev: Device):
+async def run_job(dev: Device, op: str, timeout: float = LIST_TIMEOUT_S, **params):
     async with dev.lock:
-        job = await submit(dev, Job("list"))
+        job = await submit(dev, Job(op, **params))
         try:
-            res = await asyncio.wait_for(job.result, LIST_TIMEOUT_S)
+            return await asyncio.wait_for(job.result, timeout)
         except asyncio.TimeoutError:
             raise HTTPException(504, "device did not answer")
         finally:
             dev.jobs.pop(job.id, None)
+
+
+async def run_list(dev: Device):
+    res = await run_job(dev, "list")
     if not isinstance(res, list):
         raise HTTPException(502, "bad reply from device")
     return res
@@ -217,16 +233,66 @@ async def api_files(dev_id: str, _: str = Depends(admin)):
 async def api_reboot_ap(dev_id: str, _: str = Depends(admin)):
     """Ask the device to restart into AP / settings mode (it shows offline here until it is back on WiFi)."""
     dev = get_device(dev_id)
-    async with dev.lock:
-        job = await submit(dev, Job("ap"))
-        try:
-            res = await asyncio.wait_for(job.result, LIST_TIMEOUT_S)
-        except asyncio.TimeoutError:
-            raise HTTPException(504, "device did not answer")
-        finally:
-            dev.jobs.pop(job.id, None)
+    res = await run_job(dev, "ap")
     dev.last_seen = 0.0               # it is restarting: show offline immediately
     return JSONResponse(res if isinstance(res, dict) else {"ok": True})
+
+
+@app.get("/api/devices/{dev_id}/live")
+async def api_live(dev_id: str, _: str = Depends(admin)):
+    """Latest heartbeat values. Calling this keeps the device in its fast (~1 s) reporting mode for a few seconds."""
+    d = DEVICES.get(dev_id)
+    if not d:
+        raise HTTPException(404, "unknown device")
+    d.live_until = time.time() + LIVE_VIEW_S
+    return JSONResponse({"online": d.online, "age": round(time.time() - d.last_seen, 1) if d.last_seen else None, "info": d.info})
+
+
+@app.get("/api/devices/{dev_id}/config")
+async def api_get_config(dev_id: str, _: str = Depends(admin)):
+    """Current recording-trigger settings and WiFi names (no keys) as stored on the device."""
+    return JSONResponse(await run_job(get_device(dev_id), "getcfg"))
+
+
+def _num(v, lo, hi, name):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise HTTPException(422, f"{name} must be a number")
+    if not (lo <= f <= hi):
+        raise HTTPException(422, f"{name} must be between {lo:g} and {hi:g}")
+    return f
+
+
+@app.post("/api/devices/{dev_id}/rec")
+async def api_set_rec(dev_id: str, request: Request, _: str = Depends(admin)):
+    """Update the recording trigger: mode 0 = fixed interval, 1 = on value change; interval s; dV / dA / dW thresholds."""
+    b = await request.json()
+    mode = int(_num(b.get("mode"), 0, 1, "Trigger option"))
+    iv = _num(b.get("interval"), 0.2, 60, "Interval")
+    dv = _num(b.get("dv"), 0, 1000, "Trigger voltage")
+    da = _num(b.get("da"), 0, 1000, "Trigger ampere")
+    dw = _num(b.get("dw"), 0, 100000, "Trigger watt")
+    return JSONResponse(await run_job(get_device(dev_id), "setrec", mode=mode, interval=iv, dv=dv, da=da, dw=dw))
+
+
+@app.post("/api/devices/{dev_id}/ssid2")
+async def api_set_ssid2(dev_id: str, request: Request, _: str = Depends(admin)):
+    """Enable / rename SSID-2 (backup WiFi). The key is write-only: empty keeps the stored one; forget=true clears it.
+    SSID and key travel to the device hex-encoded inside the HTTPS job and are not stored or logged here.
+    Applies at the device's next boot."""
+    b = await request.json()
+    ssid = str(b.get("ssid", ""))
+    key = str(b.get("key", ""))
+    if len(ssid.encode()) > 32:
+        raise HTTPException(422, "SSID is limited to 32 bytes")
+    if key and not (8 <= len(key.encode()) <= 64):
+        raise HTTPException(422, "WiFi key must be 8-64 characters")
+    en = 1 if b.get("en") else 0
+    if en and not ssid:
+        raise HTTPException(422, "An enabled network needs an SSID")
+    return JSONResponse(await run_job(get_device(dev_id), "setssid2", en=en, forget=1 if b.get("forget") else 0,
+                                      ssid_h=ssid.encode().hex(), key_h=key.encode().hex()))
 
 
 @app.get("/d/{dev_id}/{store}/{name}")
